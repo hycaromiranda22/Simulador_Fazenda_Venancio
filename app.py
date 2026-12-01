@@ -62,9 +62,9 @@ st.title("Fazenda Venâncio | Simulador Estratégico & Plano Safra (BB)")
 # region Upload de Planilha & Carregamento de Dados
 with st.sidebar:
     arquivo_upload = st.file_uploader(
-        "Carregar Planilha (.xlsx)",
+        "Atualizar Base de Dados (.xlsx) — Opcional",
         type=["xlsx"],
-        help="Envie uma planilha atualizada baixada do Google Sheets ou deixe em branco para usar o arquivo local.",
+        help="Opcional: envie uma cópia atualizada da planilha modelo para testar novos preços/culturas. Se deixar vazio, usa a base padrão.",
     )
     if st.button("Restaurar Padrões da Planilha", use_container_width=True):
         for k in list(st.session_state.keys()):
@@ -200,19 +200,29 @@ tab_venc = res["cenarios"].iloc[melhor_idx]
 
 with st.container(border=True):
     st.markdown(f"### Parecer Prático para o Produtor — Melhor Opção Atual: **{vencedor['Cenário']}**")
-    st.markdown(
-        f"Com **R$ {fmt_num(cap_prop, 2)}** de capital próprio e **R$ {fmt_num(tab_venc['Financ. Etapa 1 (R$)'], 2)}** "
-        f"financiados via **{res['enquadramento']}** (juros de **{fmt_num(res['taxa_bb'] * 100, 1, '% a.a.')}**), "
-        f"você implanta **{fmt_num(vencedor['Etapa 1 (ha)'], 1, ' ha')}** no Ano 0 (Etapa 1). "
-        f"Após a carência de **{carencia} ano(s)**, a parcela anual será de **R$ {fmt_num(vencedor['PMT Etapa 1 (R$)'], 2)}**, "
-        f"frente a um fluxo estabilizado de **R$ {fmt_num(vencedor['Fluxo Etapa 1 (R$)'], 2)}/ano** — deixando sobra líquida de "
-        f"**R$ {fmt_num(vencedor['Sobra Anual (R$)'], 2)}/ano** e suportando até **-{fmt_num(vencedor['Margem Quebra (%)'], 1)}%** de queda no fluxo antes de empatar com a parcela do banco."
-    )
-    if vencedor["Área Etapa 2 (ha)"] > 0:
-        st.caption(
-            f"Plano de Expansão: com a própria sobra de caixa da Etapa 1, você implanta os "
-            f"{fmt_num(vencedor['Área Etapa 2 (ha)'], 1)} ha restantes em {vencedor['Anos p/ Etapa 2']} sem precisar de novo empréstimo."
+    if area_total <= 0:
+        st.warning("Informe pelo menos **0,1 ha** de Área Suave ou Área Declivosa na barra lateral para iniciar a simulação.")
+    elif vencedor["Etapa 1 (ha)"] <= 0:
+        inv_min_01 = (vencedor["Invest. Total (R$)"] / area_total) * 0.1
+        st.warning(
+            f"Capital insuficiente no Ano 0: somando seu capital próprio (**R\$ {fmt_num(cap_prop, 2)}**) e o crédito disponível "
+            f"(**R\$ {fmt_num(res['credito_disponivel'], 2)}**), você dispõe de **R\$ {fmt_num(res['cap_fin'], 2)}**, mas implantar o mínimo "
+            f"de **0,1 ha** de **{vencedor['Cenário']}** exige **R\$ {fmt_num(inv_min_01, 2)}**. Aumente o capital próprio, a garantia real ou selecione uma cultura de menor custo."
         )
+    else:
+        st.markdown(
+            f"Com **R\$ {fmt_num(cap_prop, 2)}** de capital próprio e **R\$ {fmt_num(tab_venc['Financ. Etapa 1 (R$)'], 2)}** "
+            f"financiados via **{res['enquadramento']}** (juros de **{fmt_num(res['taxa_bb'] * 100, 1, '% a.a.')}**), "
+            f"você implanta **{fmt_num(vencedor['Etapa 1 (ha)'], 1, ' ha')}** no Ano 0 (Etapa 1). "
+            f"Após a carência de **{carencia} ano(s)**, a parcela anual será de **R\$ {fmt_num(vencedor['PMT Etapa 1 (R$)'], 2)}**, "
+            f"frente a um fluxo estabilizado de **R\$ {fmt_num(vencedor['Fluxo Etapa 1 (R$)'], 2)}/ano** — deixando sobra líquida de "
+            f"**R\$ {fmt_num(vencedor['Sobra Anual (R$)'], 2)}/ano** e suportando até **-{fmt_num(vencedor['Margem Quebra (%)'], 1)}%** de queda no fluxo antes de empatar com a parcela do banco."
+        )
+        if vencedor["Área Etapa 2 (ha)"] > 0:
+            st.caption(
+                f"Plano de Expansão: com a própria sobra de caixa da Etapa 1, você implanta os "
+                f"{fmt_num(vencedor['Área Etapa 2 (ha)'], 1)} ha restantes em {vencedor['Anos p/ Etapa 2']} sem precisar de novo empréstimo."
+            )
 
 if res["alertas_relevo"]:
     st.warning("**Alerta Agronômico de Topografia / Área:**\n\n" + "\n".join(f"- {a}" for a in res["alertas_relevo"]))

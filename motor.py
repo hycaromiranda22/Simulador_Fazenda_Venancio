@@ -102,17 +102,23 @@ def carregar_dados(fonte_xlsx):
     linhas_bb = []
     if "Plano Safra (BB)" in wb.sheetnames:
         ws_ps = wb["Plano Safra (BB)"]
-        for r in range(6, 20):
+        for r in range(6, 15):
             nome_linha = ws_ps.cell(r, 1).value
+            if not nome_linha:
+                break
+            nome_str = str(nome_linha).strip()
+            if nome_str.startswith(("2.", "Parâmetro", "SIMULADOR")):
+                break
             teto_val = to_float(ws_ps.cell(r, 3).value)
-            if not nome_linha or teto_val <= 0:
+            taxa_inv_val = to_float(ws_ps.cell(r, 5).value)
+            if teto_val <= 0 or taxa_inv_val > 1.0:
                 continue
             linhas_bb.append({
-                "linha": str(nome_linha).strip(),
+                "linha": nome_str,
                 "criterio": str(ws_ps.cell(r, 2).value or "").strip(),
                 "teto": teto_val,
                 "taxa_custeio": to_float(ws_ps.cell(r, 4).value),
-                "taxa_inv": to_float(ws_ps.cell(r, 5).value),
+                "taxa_inv": taxa_inv_val,
                 "carencia": int(round(to_float(ws_ps.cell(r, 6).value))),
                 "prazo": max(1, int(round(to_float(ws_ps.cell(r, 7).value)))),
             })
@@ -687,12 +693,17 @@ def simular(culturas, consorcios, cfg: dict, dados_fazenda: dict | None = None):
 
         fluxo_et1 = (fluxo_tot / area_cen) * area_et1 if area_cen > 0 else 0
         vpl_et1 = (vpl_tot / area_cen) * area_et1 if area_cen > 0 else 0
-        icd_et1 = 99.0 if pmt_et1 == 0 else fluxo_et1 / pmt_et1
 
-        if pmt_et1 <= 0:
+        if area_et1 <= 0:
+            icd_et1 = 0.0
+            margem_quebra = 0.0
+            margem_bb = 0.0
+        elif pmt_et1 <= 0:
+            icd_et1 = 99.0
             margem_quebra = 100.0
             margem_bb = 100.0
         else:
+            icd_et1 = fluxo_et1 / pmt_et1
             margem_quebra = max(0.0, (1.0 - (1.0 / icd_et1)) * 100.0) if icd_et1 > 0 else 0.0
             margem_bb = max(0.0, (1.0 - (1.30 / icd_et1)) * 100.0) if icd_et1 > 0 else 0.0
 
@@ -715,7 +726,13 @@ def simular(culturas, consorcios, cfg: dict, dados_fazenda: dict | None = None):
         area_rest = max(0.0, round(area_cen - area_et1, 1))
         inv_et2 = inv_ha * area_rest
         sobra_anual = fluxo_et1 - pmt_et1
-        if area_rest <= 0:
+        if area_cen <= 0:
+            anos_et2_txt = "Área total zerada"
+            anos_et2_num = 99
+        elif area_et1 <= 0:
+            anos_et2_txt = "Inviável (capital < 0,1 ha)"
+            anos_et2_num = 99
+        elif area_rest <= 0:
             anos_et2_txt = "Imediato (100% na Etapa 1)"
             anos_et2_num = 0
         elif sobra_anual <= 0:
@@ -727,7 +744,12 @@ def simular(culturas, consorcios, cfg: dict, dados_fazenda: dict | None = None):
 
         fator_choque = max(0.0, 1.0 - queda_rec - (alta_custo * 0.65))
         fluxo_estresse = fluxo_et1 * fator_choque
-        icd_estresse = 99.0 if pmt_et1 == 0 else fluxo_estresse / pmt_et1
+        if area_et1 <= 0:
+            icd_estresse = 0.0
+        elif pmt_et1 == 0:
+            icd_estresse = 99.0
+        else:
+            icd_estresse = fluxo_estresse / pmt_et1
         sobra_estresse = fluxo_estresse - pmt_et1
 
         linha_tabela = {
