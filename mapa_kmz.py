@@ -96,13 +96,18 @@ def obter_limite_declividade(nome_cultura: str, req_relevo_planilha: str = "") -
 
 
 # region Leitura e Classificação de Arquivos KMZ / KML
-def _classificar_papel(nome: str, arquivo_origem: str) -> str:
-    txt = f"{nome} {arquivo_origem}".lower()
+def _classificar_papel(nome: str, arquivo_origem: str, unico_no_arquivo: bool = True) -> str:
+    nome_low = str(nome or "").strip().lower()
+    arq_low = str(arquivo_origem or "").strip().lower()
+    txt = f"{nome_low} {arq_low}" if unico_no_arquivo else nome_low
+
     if any(k in txt for k in ("terreiro", "secagem", "armazen", "armazem", "infra", "sede", "galpao", "galpão", "agroind")):
         return "Infraestrutura / Terreiro"
-    if any(k in txt for k in ("trabalho", "perimetro", "perímetro", "fazenda", "limite", "contorno", "total")):
+    if any(k in txt for k in ("trabalho", "perimetro", "perímetro", "limite", "contorno", "total", "area_imovel", "área do imóvel")):
         return "Perímetro Total"
-    if any(k in txt for k in ("app", "reserva", "mata", "preserv", "floresta")):
+    if unico_no_arquivo and "fazenda" in arq_low and not any(k in nome_low for k in ("talhao", "talhão", "zona", "gleba", "piquete", "plantio")):
+        return "Perímetro Total"
+    if any(k in txt for k in ("app", "reserva", "mata", "preserv", "floresta", "nascente", "ciliar", "riparia", "ripária", "permanente")):
         return "APP / Reserva"
     return "Talhão Produtivo"
 
@@ -178,12 +183,17 @@ def ler_arquivos_kmz(arquivos_enviados, incluir_ocultos: bool = False) -> list[d
                     brutos.append({
                         "nome": rotulo,
                         "arquivo": nome_arq,
-                        "papel": _classificar_papel(rotulo, nome_arq),
                         "poly_wgs84": poly,
                     })
 
     if not brutos:
         return []
+
+    contagem_por_arq = {}
+    for b in brutos:
+        contagem_por_arq[b["arquivo"]] = contagem_por_arq.get(b["arquivo"], 0) + 1
+    for b in brutos:
+        b["papel"] = _classificar_papel(b["nome"], b["arquivo"], unico_no_arquivo=(contagem_por_arq[b["arquivo"]] == 1))
 
     uniao_geral = unary_union([item["poly_wgs84"] for item in brutos])
     centroide = uniao_geral.centroid
@@ -476,15 +486,47 @@ def analisar_relevo_talhao(talhao_m, dados_relevo: dict | None, req_relevo_cultu
     }
 
 
-def resumir_areas_fazenda(poligonos: list[dict], dados_relevo: dict | None = None) -> dict:
-    """Calcula rapidamente as métricas de topo (Perímetro, Talhões, Terreiro, Mata e áreas Suave/Declivosa)."""
+def _separar_zonas_produtivas_e_app(poligonos: list[dict], alocacoes_talhoes: dict[str, dict] | None = None):
+    """Separa polígonos editáveis entre Talhões Produtivos e Zonas de APP/Reserva (respeitando o checkbox da tela)."""
+    aloc = alocacoes_talhoes or {}
+    talhoes_prod = []
+    zonas_app = []
+    for p in poligonos:
+        if p["papel"] in ("Perímetro Total", "Infraestrutura / Terreiro"):
+            continue
+        cfg = aloc.get(p["nome"], {})
+        eh_app = bool(cfg.get("eh_app", p["papel"] == "APP / Reserva"))
+        if eh_app:
+            zonas_app.append(p)
+        else:
+            talhoes_prod.append(p)
+    return talhoes_prod, zonas_app
+
+
+def resumir_areas_fazenda(
+    poligonos: list[dict],
+    dados_relevo: dict | None = None,
+    alocacoes_talhoes: dict[str, dict] | None = None,
+) -> dict:
+    """Calcula métricas de topo (Perímetro, Talhões Úteis, Terreiro, APP/Reserva e áreas Suave/Declivosa fora de APP)."""
     perimetros = [p for p in poligonos if p["papel"] == "Perímetro Total"]
     infras = [p for p in poligonos if p["papel"] == "Infraestrutura / Terreiro"]
-    apps = [p for p in poligonos if p["papel"] == "APP / Reserva"]
-    talhoes = [p for p in poligonos if p["papel"] == "Talhão Produtivo"]
+    talhoes, apps = _separar_zonas_produtivas_e_app(poligonos, alocacoes_talhoes)
+
+    uniao_apps = unary_union([a["poly_m"] for a in apps]) if apps else Polygon()
+    area_app_marcada = round(uniao_apps.area / 10_000.0, 2) if not uniao_apps.is_empty else 0.0
+
+    # Desconta eventual sobreposição de APP dos talhões produtivos
+    talhoes_limpos_m = []
+    for tal in talhoes:
+        g = tal["poly_m"].difference(uniao_apps) if not uniao_apps.is_empty else tal["poly_m"]
+        if not g.is_valid:
+            g = g.buffer(0)
+        if not g.is_empty and g.area > 10.0:
+            talhoes_limpos_m.append(g)
 
     area_perim_tot = round(sum(p["area_ha"] for p in perimetros), 2)
-    area_talhoes_tot = round(sum(p["area_ha"] for p in talhoes), 2)
+    area_talhoes_tot = round(sum(g.area / 10_000.0 for g in talhoes_limpos_m), 2)
     area_infra_tot = round(sum(p["area_ha"] for p in infras), 2)
 
     area_remanescente_ha = 0.0
@@ -497,8 +539,8 @@ def resumir_areas_fazenda(poligonos: list[dict], dados_relevo: dict | None = Non
     area_suave_tot = 0.0
     area_decl_tot = 0.0
     if dados_relevo is not None:
-        for tal in talhoes:
-            info = analisar_relevo_talhao(tal["poly_m"], dados_relevo)
+        for g_tal in talhoes_limpos_m:
+            info = analisar_relevo_talhao(g_tal, dados_relevo)
             if info:
                 area_suave_tot += info["area_suave_ha"]
                 area_decl_tot += info["area_declivosa_ha"]
@@ -507,6 +549,7 @@ def resumir_areas_fazenda(poligonos: list[dict], dados_relevo: dict | None = Non
         "area_perim_tot": area_perim_tot,
         "area_talhoes_tot": area_talhoes_tot,
         "area_infra_tot": area_infra_tot,
+        "area_app_marcada_ha": area_app_marcada,
         "area_remanescente_ha": area_remanescente_ha,
         "area_suave_mde_ha": round(area_suave_tot, 2),
         "area_declivosa_mde_ha": round(area_decl_tot, 2),
@@ -958,8 +1001,8 @@ def processar_croqui_fazenda(
 
     perimetros = [p for p in poligonos if p["papel"] == "Perímetro Total"]
     infras = [p for p in poligonos if p["papel"] == "Infraestrutura / Terreiro"]
-    apps = [p for p in poligonos if p["papel"] == "APP / Reserva"]
-    talhoes = [p for p in poligonos if p["papel"] == "Talhão Produtivo"]
+    talhoes, apps = _separar_zonas_produtivas_e_app(poligonos, alocacoes_talhoes)
+    uniao_apps = unary_union([a["poly_m"] for a in apps]) if apps else Polygon()
 
     area_remanescente_ha = 0.0
     perim_m = unary_union([p["poly_m"] for p in perimetros]) if perimetros else unary_union([p["poly_m"] for p in poligonos])
@@ -1043,7 +1086,7 @@ def processar_croqui_fazenda(
             "Cultura Alocada": "Terreiro & Secagem",
             "Área Total (ha)": inf["area_ha"],
             "Área Apta (ha)": inf["area_ha"],
-            "Inviável / Descart. (ha)": 0.0,
+            "Inviável / APP (ha)": 0.0,
             "Etapa 1 Ano 0 (ha)": inf["area_ha"],
             "Etapa 2 Expansão (ha)": 0.0,
             "Mudas / Plantas Est.": "-",
@@ -1057,7 +1100,84 @@ def processar_croqui_fazenda(
         resumo_linhas.append(linha_inf)
         itens_kml.append({"nome": inf["nome"], "tipo": "infra", "geom_m": inf["poly_m"], "desc": f"Infraestrutura ({_fmt_pt(inf['area_ha'])} ha)"})
 
-    # 3. Talhões Produtivos (com filtro real de aptidão por declividade + eliminação de retalhos inviáveis)
+    # 2b. Zonas de APP / Reserva Legal (verde floresta — bloqueadas para plantio e subtraídas de talhões sobrepostos)
+    legenda_app_mostrada = False
+    for app_p in apps:
+        cfg_a = alocacoes_talhoes.get(app_p["nome"], {})
+        nome_app = str(cfg_a.get("nome_exibicao") or app_p["nome"]).strip()
+        if eh_modo_croqui:
+            _add_fill_layer(app_p["poly_m"], "#2E7D32", 0.44)
+            lons_a, lats_a = _extrair_bordas_wgs84(app_p["poly_m"], to_wgs84)
+            if lons_a:
+                fig.add_trace(
+                    _TraceMapa(
+                        lon=lons_a,
+                        lat=lats_a,
+                        mode="lines",
+                        line=dict(color="#66BB6A", width=2.2),
+                        name="Zona de APP / Reserva (Proibido Plantar)",
+                        showlegend=(not legenda_app_mostrada),
+                        hovertemplate=(
+                            f"<b>{nome_app} — Zona de APP / Reserva</b><br>"
+                            f"Área Protegida: {_fmt_pt(app_p['area_ha'])} ha (Bloqueada para plantio)<extra></extra>"
+                        ),
+                    )
+                )
+            hlon, hlat = _pontos_hover_wgs84(app_p["poly_m"], to_wgs84)
+            if hlon:
+                fig.add_trace(
+                    _TraceMapa(
+                        lon=hlon,
+                        lat=hlat,
+                        mode="markers",
+                        marker=dict(size=15, color="#2E7D32", opacity=0.01),
+                        showlegend=False,
+                        hovertemplate=(
+                            f"<b>{nome_app} — Zona de APP / Reserva</b><br>"
+                            f"Área Protegida: {_fmt_pt(app_p['area_ha'])} ha (Bloqueada para plantio)<extra></extra>"
+                        ),
+                    )
+                )
+            legenda_app_mostrada = True
+        elif eh_modo_curvas or eh_modo_declive:
+            lons_a, lats_a = _extrair_bordas_wgs84(app_p["poly_m"], to_wgs84)
+            if lons_a:
+                fig.add_trace(
+                    _TraceMapa(
+                        lon=lons_a,
+                        lat=lats_a,
+                        mode="lines",
+                        line=dict(color="#66BB6A", width=2.0),
+                        name=f"{nome_app} — APP ({_fmt_pt(app_p['area_ha'])} ha)",
+                        hovertemplate=f"<b>{nome_app} (APP / Reserva)</b><br>Área: {_fmt_pt(app_p['area_ha'])} ha<extra></extra>",
+                    )
+                )
+
+        linha_app = {
+            "Zona / Polígono": nome_app,
+            "Cultura Alocada": "APP / Reserva (Protegida)",
+            "Área Total (ha)": app_p["area_ha"],
+            "Área Apta (ha)": 0.0,
+            "Inviável / APP (ha)": app_p["area_ha"],
+            "Etapa 1 Ano 0 (ha)": 0.0,
+            "Etapa 2 Expansão (ha)": 0.0,
+            "Mudas / Plantas Est.": "0 (Preservação)",
+            "Investimento Etapa 1 (R$)": 0.0,
+        }
+        if dados_relevo is not None:
+            info_rel_app = analisar_relevo_talhao(app_p["poly_m"], dados_relevo)
+            linha_app["Decliv. Média (%)"] = info_rel_app["decl_media"] if info_rel_app else 0.0
+            linha_app["Face Solar"] = info_rel_app["face"] if info_rel_app else "-"
+            linha_app["Regra de Relevo"] = "APP / Preservação Permanente"
+        resumo_linhas.append(linha_app)
+        itens_kml.append({
+            "nome": f"{nome_app} - APP / Reserva (Proibido Plantar)",
+            "tipo": "app",
+            "geom_m": app_p["poly_m"],
+            "desc": f"Área de Preservação Permanente / Reserva: {_fmt_pt(app_p['area_ha'])} ha",
+        })
+
+    # 3. Talhões Produtivos (descontando APP sobreposta + filtro real de aptidão por declividade)
     legenda_et2_mostrada = False
     legenda_inapta_mostrada = False
 
@@ -1073,7 +1193,17 @@ def processar_croqui_fazenda(
         sombra_cfg = cfg_t.get("sombra")
         req_relevo = str(cfg_t.get("relevo", ""))
 
-        info_rel = analisar_relevo_talhao(tal["poly_m"], dados_relevo, req_relevo)
+        # Subtrai automaticamente qualquer zona de APP que esteja dentro ou sobreposta ao talhão
+        area_app_sobreposta_ha = 0.0
+        if not uniao_apps.is_empty:
+            poly_talhao_util = tal["poly_m"].difference(uniao_apps)
+            if not poly_talhao_util.is_valid:
+                poly_talhao_util = poly_talhao_util.buffer(0)
+            area_app_sobreposta_ha = max(0.0, round((tal["poly_m"].area - poly_talhao_util.area) / 10_000.0, 2))
+        else:
+            poly_talhao_util = tal["poly_m"]
+
+        info_rel = analisar_relevo_talhao(poly_talhao_util, dados_relevo, req_relevo)
         if info_rel is not None:
             area_suave_mde_tot += info_rel["area_suave_ha"]
             area_decl_mde_tot += info_rel["area_declivosa_ha"]
@@ -1109,8 +1239,8 @@ def processar_croqui_fazenda(
 
         if cultura_nome == "(Não plantado)":
             if eh_modo_croqui:
-                _add_fill_layer(tal["poly_m"], "#94A3B8", 0.22)
-                lons, lats = _extrair_bordas_wgs84(tal["poly_m"], to_wgs84)
+                _add_fill_layer(poly_talhao_util, "#94A3B8", 0.22)
+                lons, lats = _extrair_bordas_wgs84(poly_talhao_util, to_wgs84)
                 if lons:
                     fig.add_trace(
                         _TraceMapa(
@@ -1127,7 +1257,7 @@ def processar_croqui_fazenda(
                 "Cultura Alocada": "Não selecionada",
                 "Área Total (ha)": tal["area_ha"],
                 "Área Apta (ha)": 0.0,
-                "Inviável / Descart. (ha)": 0.0,
+                "Inviável / APP (ha)": 0.0,
                 "Etapa 1 Ano 0 (ha)": 0.0,
                 "Etapa 2 Expansão (ha)": 0.0,
                 "Mudas / Plantas Est.": "0",
@@ -1140,40 +1270,47 @@ def processar_croqui_fazenda(
             resumo_linhas.append(linha_t)
             continue
 
-        # Aplica recorte real de aptidão (declividade + abertura operacional + área mínima por mancha)
+        # Aplica recorte real de aptidão sobre a área fora de APP (declividade + abertura operacional + área mínima)
+        area_util_pos_app_ha = round(poly_talhao_util.area / 10_000.0, 2) if not poly_talhao_util.is_empty else 0.0
         if dados_relevo is not None and restringir_por_aptidao:
             geom_apta_m, geom_inapta_m, info_apt = filtrar_zonas_aptas_talhao(
-                tal["poly_m"],
+                poly_talhao_util,
                 dados_relevo,
                 cultura_nome,
                 req_relevo,
                 area_min_fragmento_ha=area_min_fragmento_ha,
             )
             area_apta_ha = info_apt["area_apta_ha"]
-            area_inapta_ha = info_apt["area_inapta_ha"]
+            area_inapta_decl_ha = info_apt["area_inapta_ha"]
+            area_inapta_ha = round(area_inapta_decl_ha + area_app_sobreposta_ha, 2)
             regra_txt = info_apt["regra"]
 
             if area_apta_ha <= 0:
                 alertas_talhoes.append(
-                    f"**{nome_exib} ({cultura_nome}):** 100% inviável para a regra **{regra_txt}** "
-                    f"(declividade acima do limite ou fragmentos isolados menores que {_fmt_pt(area_min_fragmento_ha)} ha)."
+                    f"**{nome_exib} ({cultura_nome}):** 100% bloqueado/inviável para **{regra_txt}** "
+                    f"(APP sobreposta, declividade acima do limite ou fragmentos menores que {_fmt_pt(area_min_fragmento_ha)} ha)."
                 )
             elif area_inapta_ha >= 0.15:
-                det_ret = (
-                    f" (inclui {_fmt_pt(info_apt['area_descartada_retalho_ha'])} ha de faixas estreitas/retalhos inviáveis)"
-                    if info_apt["area_descartada_retalho_ha"] >= 0.1
-                    else ""
-                )
+                partes_motivo = []
+                if area_app_sobreposta_ha >= 0.05:
+                    partes_motivo.append(f"{_fmt_pt(area_app_sobreposta_ha)} ha de APP sobreposta")
+                if area_inapta_decl_ha >= 0.05:
+                    partes_motivo.append(f"{_fmt_pt(area_inapta_decl_ha)} ha por declive/retalho")
+                motivo_str = f" ({' + '.join(partes_motivo)})" if partes_motivo else ""
                 alertas_talhoes.append(
                     f"**{nome_exib} ({cultura_nome} — {regra_txt}):** apenas **{_fmt_pt(area_apta_ha)} ha** de {_fmt_pt(tal['area_ha'])} ha "
-                    f"são operacionalmente viáveis; **{_fmt_pt(area_inapta_ha)} ha** foram excluídos da conta{det_ret}."
+                    f"são viáveis; **{_fmt_pt(area_inapta_ha)} ha** foram excluídos da conta{motivo_str}."
                 )
         else:
-            geom_apta_m = tal["poly_m"]
+            geom_apta_m = poly_talhao_util
             geom_inapta_m = Polygon()
-            area_apta_ha = tal["area_ha"]
-            area_inapta_ha = 0.0
+            area_apta_ha = area_util_pos_app_ha
+            area_inapta_ha = area_app_sobreposta_ha
             regra_txt = obter_limite_declividade(cultura_nome, req_relevo)["rotulo"] + " (sem recorte)"
+            if area_app_sobreposta_ha >= 0.15:
+                alertas_talhoes.append(
+                    f"**{nome_exib} ({cultura_nome}):** **{_fmt_pt(area_app_sobreposta_ha)} ha** de zona de APP sobreposta foram descontados automaticamente."
+                )
 
         # Calcula Etapa 1 vs. Etapa 2 APENAS sobre a Área Apta!
         if area_apta_ha <= 0:
@@ -1324,7 +1461,7 @@ def processar_croqui_fazenda(
             "Cultura Alocada": cultura_nome,
             "Área Total (ha)": tal["area_ha"],
             "Área Apta (ha)": area_apta_ha,
-            "Inviável / Descart. (ha)": area_inapta_ha,
+            "Inviável / APP (ha)": area_inapta_ha,
             "Etapa 1 Ano 0 (ha)": round(ha_viavel, 2),
             "Etapa 2 Expansão (ha)": round(ha_expansao, 2),
             "Mudas / Plantas Est.": txt_mudas,
@@ -1485,6 +1622,7 @@ def _gerar_kmz_saida(itens_kml: list[dict], to_wgs84) -> bytes:
     estilos = {
         "perimetro": ("ff35d8fd", "00ffffff", "3"),
         "infra": ("ff0098ff", "660098ff", "2"),
+        "app": ("ff6abb66", "70327d2e", "2.2"),
         "etapa1": ("ff53c800", "6653c800", "2.5"),
         "etapa2": ("ffe1d5cb", "33e1d5cb", "1.8"),
         "inapta": ("cc5053ef", "405053ef", "1.6"),
