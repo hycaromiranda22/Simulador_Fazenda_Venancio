@@ -224,7 +224,6 @@ def gerar_linhas_plantio(
     segmentos_rot = []
     comprimento_m = 0.0
     y = miny + (esp_linha * 0.5)
-    # Limita a no máximo 450 linhas por talhão para manter renderização instantânea no navegador
     passo_visual = esp_linha
     n_linhas_est = (maxy - miny) / esp_linha if esp_linha > 0 else 0
     fator_amostra = 1
@@ -283,7 +282,6 @@ def processar_croqui_fazenda(
     apps = [p for p in poligonos if p["papel"] == "APP / Reserva"]
     talhoes = [p for p in poligonos if p["papel"] == "Talhão Produtivo"]
 
-    # Área remanescente (Mata / Pasto nativo / Não alocada dentro do perímetro total)
     area_remanescente_ha = 0.0
     geom_remanescente_m = Polygon()
     if perimetros:
@@ -306,7 +304,7 @@ def processar_croqui_fazenda(
     for idx_p, p in enumerate(perimetros):
         for lons, lats in _extrair_aneis_wgs84(p["poly_m"], to_wgs84):
             fig.add_trace(
-                go.Scattermapbox(
+                go.Scattermap(
                     lon=lons,
                     lat=lats,
                     mode="lines",
@@ -322,7 +320,7 @@ def processar_croqui_fazenda(
     for idx_i, inf in enumerate(infras):
         for lons, lats in _extrair_aneis_wgs84(inf["poly_m"], to_wgs84):
             fig.add_trace(
-                go.Scattermapbox(
+                go.Scattermap(
                     lon=lons,
                     lat=lats,
                     mode="lines",
@@ -360,7 +358,7 @@ def processar_croqui_fazenda(
         if cultura_nome == "(Não plantado)":
             for lons, lats in _extrair_aneis_wgs84(tal["poly_m"], to_wgs84):
                 fig.add_trace(
-                    go.Scattermapbox(
+                    go.Scattermap(
                         lon=lons,
                         lat=lats,
                         mode="lines",
@@ -396,7 +394,7 @@ def processar_croqui_fazenda(
         # Desenha Etapa 1 (preenchido)
         for idx_a, (lons, lats) in enumerate(_extrair_aneis_wgs84(et1_m, to_wgs84)):
             fig.add_trace(
-                go.Scattermapbox(
+                go.Scattermap(
                     lon=lons,
                     lat=lats,
                     mode="lines",
@@ -412,11 +410,11 @@ def processar_croqui_fazenda(
                 )
             )
 
-        # Desenha Etapa 2 (expansão futura, borda tracejada/transparente)
+        # Desenha Etapa 2 (expansão futura)
         if not et2_m.is_empty and ha_expansao > 0.02:
             for idx_b, (lons, lats) in enumerate(_extrair_aneis_wgs84(et2_m, to_wgs84)):
                 fig.add_trace(
-                    go.Scattermapbox(
+                    go.Scattermap(
                         lon=lons,
                         lat=lats,
                         mode="lines",
@@ -443,7 +441,7 @@ def processar_croqui_fazenda(
                 all_lats.extend(list(ys) + [None])
 
             fig.add_trace(
-                go.Scattermapbox(
+                go.Scattermap(
                     lon=all_lons,
                     lat=all_lats,
                     mode="lines",
@@ -496,7 +494,7 @@ def processar_croqui_fazenda(
 
     fig.update_layout(
         height=610,
-        mapbox=dict(
+        map=dict(
             style="white-bg",
             layers=[
                 {
