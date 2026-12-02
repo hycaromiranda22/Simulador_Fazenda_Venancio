@@ -814,7 +814,9 @@ with tab5:
                     )
                     dados_relevo = None
 
-            talhoes_kmz = [p for p in poligonos_kmz if p["papel"] == "Talhão Produtivo"]
+            zonas_editaveis_kmz = [
+                p for p in poligonos_kmz if p["papel"] not in ("Perímetro Total", "Infraestrutura / Terreiro")
+            ]
 
             mapa_inv_ha = {"(Não plantado)": 0.0}
             mapa_relevo_req = {"(Não plantado)": ""}
@@ -832,71 +834,99 @@ with tab5:
 
             opcoes_plantio_kmz = ["(Não plantado)"] + res["motor"]["cultura"].tolist() + res["consorcios"]["consorcio"].tolist()
 
-            st.markdown("#### Distribuição de Culturas por Talhão Mapeado")
+            st.markdown("#### Distribuição de Culturas & Zonas de APP por Polígono")
             alocacoes_kmz = {}
-            if not talhoes_kmz:
-                st.warning("Nenhum talhão de plantio foi identificado (apenas perímetro ou infraestrutura). Renomeie as zonas de plantio no Google Earth se necessário.")
+            if not zonas_editaveis_kmz:
+                st.warning("Nenhuma zona de plantio ou APP foi identificada (apenas perímetro ou infraestrutura).")
             else:
-                cols_tal = st.columns(min(3, len(talhoes_kmz)))
-                for idx_t, tal in enumerate(talhoes_kmz):
+                cols_tal = st.columns(min(3, len(zonas_editaveis_kmz)))
+                for idx_t, tal in enumerate(zonas_editaveis_kmz):
                     with cols_tal[idx_t % len(cols_tal)]:
                         with st.container(border=True):
+                            eh_app_padrao = (tal["papel"] == "APP / Reserva")
+                            rotulo_padrao = f"APP / Reserva {idx_t + 1}" if eh_app_padrao else f"Talhão {idx_t + 1}"
                             nome_legenda = st.text_input(
                                 f"Nome no mapa ({fmt_num(tal['area_ha'], 2, ' ha')}):",
-                                value=f"Talhão {idx_t + 1}",
+                                value=rotulo_padrao,
                                 key=f"kmz_nome_{idx_t}",
                                 help=f"Nome original no KMZ: {tal['nome']}",
                             )
-                            idx_def = min(idx_t + 1, len(opcoes_plantio_kmz) - 1)
-                            cult_esc = st.selectbox(
-                                "Cultura / Consórcio:",
-                                options=opcoes_plantio_kmz,
-                                index=idx_def,
-                                key=f"kmz_cult_{idx_t}",
+                            eh_app = st.checkbox(
+                                "Zona de APP / Reserva (proibido plantar)",
+                                value=eh_app_padrao,
+                                key=f"kmz_app_{idx_t}",
+                                help="Bloqueia o plantio nesta área e desconta este polígono de qualquer talhão produtivo que se sobreponha a ele.",
                             )
-                            esp_pad = obter_espacamento_cultura(cult_esc)
-                            c_e1, c_e2 = st.columns(2)
-                            with c_e1:
-                                esp_l = st.number_input(
-                                    "Entre linhas (m)",
-                                    min_value=0.2,
-                                    max_value=50.0,
-                                    value=float(esp_pad["esp_linha"]),
-                                    step=0.1,
-                                    key=f"kmz_espl_{idx_t}",
+                            if eh_app:
+                                st.caption("Área protegida: excluída do plantio, do orçamento e subtraída de talhões sobrepostos.")
+                                alocacoes_kmz[tal["nome"]] = {
+                                    "nome_exibicao": nome_legenda,
+                                    "eh_app": True,
+                                    "cultura": "(Não plantado)",
+                                    "inv_ha": 0.0,
+                                    "relevo": "",
+                                    "esp_linha": 3.0,
+                                    "esp_planta": 2.0,
+                                    "unidade": "mudas",
+                                    "sombra": None,
+                                }
+                            else:
+                                idx_def = min(idx_t + 1, len(opcoes_plantio_kmz) - 1)
+                                cult_esc = st.selectbox(
+                                    "Cultura / Consórcio:",
+                                    options=opcoes_plantio_kmz,
+                                    index=idx_def,
+                                    key=f"kmz_cult_{idx_t}",
                                 )
-                            with c_e2:
-                                esp_p = st.number_input(
-                                    "Entre plantas (m)",
-                                    min_value=0.1,
-                                    max_value=50.0,
-                                    value=float(esp_pad["esp_planta"]),
-                                    step=0.1,
-                                    key=f"kmz_espp_{idx_t}",
-                                )
-                            alocacoes_kmz[tal["nome"]] = {
-                                "nome_exibicao": nome_legenda,
-                                "cultura": cult_esc,
-                                "inv_ha": mapa_inv_ha.get(cult_esc, 0.0),
-                                "relevo": mapa_relevo_req.get(cult_esc, ""),
-                                "esp_linha": esp_l,
-                                "esp_planta": esp_p,
-                                "unidade": esp_pad["unidade"],
-                                "sombra": esp_pad["sombra"],
-                            }
+                                esp_pad = obter_espacamento_cultura(cult_esc)
+                                c_e1, c_e2 = st.columns(2)
+                                with c_e1:
+                                    esp_l = st.number_input(
+                                        "Entre linhas (m)",
+                                        min_value=0.2,
+                                        max_value=50.0,
+                                        value=float(esp_pad["esp_linha"]),
+                                        step=0.1,
+                                        key=f"kmz_espl_{idx_t}",
+                                    )
+                                with c_e2:
+                                    esp_p = st.number_input(
+                                        "Entre plantas (m)",
+                                        min_value=0.1,
+                                        max_value=50.0,
+                                        value=float(esp_pad["esp_planta"]),
+                                        step=0.1,
+                                        key=f"kmz_espp_{idx_t}",
+                                    )
+                                alocacoes_kmz[tal["nome"]] = {
+                                    "nome_exibicao": nome_legenda,
+                                    "eh_app": False,
+                                    "cultura": cult_esc,
+                                    "inv_ha": mapa_inv_ha.get(cult_esc, 0.0),
+                                    "relevo": mapa_relevo_req.get(cult_esc, ""),
+                                    "esp_linha": esp_l,
+                                    "esp_planta": esp_p,
+                                    "unidade": esp_pad["unidade"],
+                                    "sombra": esp_pad["sombra"],
+                                }
 
             # 1. Cartões de métricas de área (no topo, antes do menu do mapa)
-            resumo_areas = resumir_areas_fazenda(poligonos_kmz, dados_relevo)
+            resumo_areas = resumir_areas_fazenda(poligonos_kmz, dados_relevo, alocacoes_kmz)
+            area_protegida_tot = round(resumo_areas["area_app_marcada_ha"] + resumo_areas["area_remanescente_ha"], 2)
             k1, k2, k3, k4 = st.columns(4)
             k1.metric(
                 "Perímetro Total (KMZ)",
                 f"{fmt_num(resumo_areas['area_perim_tot'], 2)} ha"
                 if resumo_areas["area_perim_tot"] > 0
-                else f"{fmt_num(resumo_areas['area_talhoes_tot'] + resumo_areas['area_infra_tot'], 2)} ha",
+                else f"{fmt_num(resumo_areas['area_talhoes_tot'] + resumo_areas['area_app_marcada_ha'] + resumo_areas['area_infra_tot'], 2)} ha",
             )
-            k2.metric("Talhões de Plantio", f"{fmt_num(resumo_areas['area_talhoes_tot'], 2)} ha")
+            k2.metric("Talhões Úteis (Fora APP)", f"{fmt_num(resumo_areas['area_talhoes_tot'], 2)} ha")
             k3.metric("Terreiro & Secagem", f"{fmt_num(resumo_areas['area_infra_tot'], 2)} ha")
-            k4.metric("Mata / Área Remanescente", f"{fmt_num(resumo_areas['area_remanescente_ha'], 2)} ha")
+            k4.metric(
+                "APP / Reserva & Mata",
+                f"{fmt_num(area_protegida_tot, 2)} ha",
+                help=f"APP marcada nos polígonos: {fmt_num(resumo_areas['area_app_marcada_ha'], 2)} ha | Remanescente: {fmt_num(resumo_areas['area_remanescente_ha'], 2)} ha",
+            )
 
             # 2. Faixa azul de relevo + botão de aplicar na barra lateral
             if dados_relevo is not None and (resumo_areas["area_suave_mde_ha"] + resumo_areas["area_declivosa_mde_ha"]) > 0:
@@ -1018,7 +1048,7 @@ with tab5:
                 for col_f2 in [
                     "Área Total (ha)",
                     "Área Apta (ha)",
-                    "Inviável / Descart. (ha)",
+                    "Inviável / APP (ha)",
                     "Etapa 1 Ano 0 (ha)",
                     "Etapa 2 Expansão (ha)",
                     "Investimento Etapa 1 (R$)",
