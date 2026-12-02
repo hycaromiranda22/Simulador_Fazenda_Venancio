@@ -23,6 +23,7 @@ from mapa_kmz import (
     ler_arquivos_kmz,
     obter_espacamento_cultura,
     processar_croqui_fazenda,
+    resumir_areas_fazenda,
 )
 from motor import (
     carregar_dados,
@@ -729,7 +730,7 @@ with tab4:
         st.dataframe(df_est_exibir, use_container_width=True, hide_index=True)
 # endregion
 
-# region Aba 5: Mapa & Croqui de Plantio (KMZ + Relevo Automático Limpo)
+# region Aba 5: Mapa & Croqui de Plantio (KMZ + Aptidão Real por Declividade)
 @st.cache_data(ttl=3600, show_spinner=False)
 def _buscar_relevo_em_cache(bbox_arredondado: tuple[float, float, float, float], lon0: float, lat0: float):
     return buscar_relevo_automatico(bbox_arredondado, lon0=lon0, lat0=lat0, grade_n=14)
@@ -738,11 +739,12 @@ def _buscar_relevo_em_cache(bbox_arredondado: tuple[float, float, float, float],
 with tab5:
     st.subheader("Mapa Interativo & Croqui de Plantio (.KMZ)")
     st.caption(
-        "Envie apenas o(s) arquivo(s) .kmz da propriedade: o simulador exibe os talhões sobre o satélite, "
-        "recorta a Etapa 1 conforme o orçamento do Ano 0 e consulta automaticamente o relevo via satélite (SRTM 30m / Copernicus)."
+        "Envie apenas o(s) arquivo(s) .kmz da propriedade: o simulador consulta o relevo via satélite (SRTM 30m / Copernicus), "
+        "filtra automaticamente apenas as zonas aptas para a declividade de cada cultura (descartando faixas inviáveis de mecanizar e retalhos pequenos) "
+        "e recorta a Etapa 1 conforme o orçamento do Ano 0."
     )
 
-    up_kmz_col, opt_col = st.columns([1.8, 1.2])
+    up_kmz_col, opt_col = st.columns([1.6, 1.4])
     with up_kmz_col:
         arquivos_kmz = st.file_uploader(
             "Enviar arquivo(s) .KMZ ou .KML da Fazenda",
@@ -755,12 +757,18 @@ with tab5:
         ativar_relevo_auto = st.checkbox(
             "Ativar leitura automática de relevo (Satélite)",
             value=True,
-            help="Calcula declividade média, face solar, área 3D e curvas de nível suavizadas usando apenas as coordenadas do .kmz.",
+            help="Calcula declividade, área 3D, face solar e curvas de nível suavizadas usando apenas as coordenadas do .kmz.",
+        )
+        restringir_aptidao_kmz = st.checkbox(
+            "Plantar só em zonas aptas de declividade (descartar inviáveis)",
+            value=True,
+            disabled=(not ativar_relevo_auto),
+            help="Recorta cada talhão mantendo só o que a cultura suporta (0–20% mecanizáveis; 0–45% perenes) e exclui gargalos estreitos e retalhos ilógicos.",
         )
         limitar_orcamento_kmz = st.checkbox(
             "Recortar Etapa 1 pelo orçamento do Ano 0?",
             value=True,
-            help="Separa cada talhão em Etapa 1 (colorido = viável hoje) e Etapa 2 (cinza = expansão futura).",
+            help="Separa a área apta de cada talhão em Etapa 1 (colorido = viável hoje) e Etapa 2 (cinza = expansão futura).",
         )
         incluir_ocultos_kmz = st.checkbox(
             "Incluir polígonos desmarcados no Google Earth?",
@@ -797,7 +805,7 @@ with tab5:
                     st.success(
                         f"Relevo carregado via **{dados_relevo['fonte']}** • "
                         f"Altitude na área: **{fmt_num(dados_relevo['elev_min_geral'], 0)} m a {fmt_num(dados_relevo['elev_max_geral'], 0)} m** "
-                        f"(macrozoneamento inicial — marcação fina de covas exige conferência em campo)."
+                        f"(macrozoneamento inicial — marcação fina em campo exige conferência local)."
                     )
                 except Exception as exc_rel:
                     st.warning(
@@ -807,12 +815,6 @@ with tab5:
                     dados_relevo = None
 
             talhoes_kmz = [p for p in poligonos_kmz if p["papel"] == "Talhão Produtivo"]
-            perimetros_kmz = [p for p in poligonos_kmz if p["papel"] == "Perímetro Total"]
-            infras_kmz = [p for p in poligonos_kmz if p["papel"] == "Infraestrutura / Terreiro"]
-
-            area_perim_tot = sum(p["area_ha"] for p in perimetros_kmz)
-            area_talhoes_tot = sum(p["area_ha"] for p in talhoes_kmz)
-            area_infra_tot = sum(p["area_ha"] for p in infras_kmz)
 
             mapa_inv_ha = {"(Não plantado)": 0.0}
             mapa_relevo_req = {"(Não plantado)": ""}
@@ -883,7 +885,42 @@ with tab5:
                                 "sombra": esp_pad["sombra"],
                             }
 
-            # Seletor limpo de visualização: mostra 1 camada clara por vez (sem poluição)
+            # 1. Cartões de métricas de área (no topo, antes do menu do mapa)
+            resumo_areas = resumir_areas_fazenda(poligonos_kmz, dados_relevo)
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(
+                "Perímetro Total (KMZ)",
+                f"{fmt_num(resumo_areas['area_perim_tot'], 2)} ha"
+                if resumo_areas["area_perim_tot"] > 0
+                else f"{fmt_num(resumo_areas['area_talhoes_tot'] + resumo_areas['area_infra_tot'], 2)} ha",
+            )
+            k2.metric("Talhões de Plantio", f"{fmt_num(resumo_areas['area_talhoes_tot'], 2)} ha")
+            k3.metric("Terreiro & Secagem", f"{fmt_num(resumo_areas['area_infra_tot'], 2)} ha")
+            k4.metric("Mata / Área Remanescente", f"{fmt_num(resumo_areas['area_remanescente_ha'], 2)} ha")
+
+            # 2. Faixa azul de relevo + botão de aplicar na barra lateral
+            if dados_relevo is not None and (resumo_areas["area_suave_mde_ha"] + resumo_areas["area_declivosa_mde_ha"]) > 0:
+                s_c1, s_c2 = st.columns([2.2, 1])
+                with s_c1:
+                    st.info(
+                        f"**Relevo estimado nos talhões (Satélite):** "
+                        f"**{fmt_num(resumo_areas['area_suave_mde_ha'], 2)} ha** suaves (0–20%) + "
+                        f"**{fmt_num(resumo_areas['area_declivosa_mde_ha'], 2)} ha** declivosos (>20%)."
+                    )
+                with s_c2:
+                    def _aplicar_areas_relevo(suave_val: float, decl_val: float):
+                        st.session_state["in_suave"] = fmt_num(suave_val, 2)
+                        st.session_state["in_decl"] = fmt_num(decl_val, 2)
+
+                    st.button(
+                        "Aplicar áreas do Relevo no Simulador",
+                        use_container_width=True,
+                        on_click=_aplicar_areas_relevo,
+                        args=(resumo_areas["area_suave_mde_ha"], resumo_areas["area_declivosa_mde_ha"]),
+                        help="Atualiza Área Suave e Área Declivosa na barra lateral com os valores estimados automaticamente.",
+                    )
+
+            # 3. Menu de marcação do mapa (posicionado abaixo dos valores e abaixo da faixa azul)
             opcoes_vis = ["Croqui de Plantio (Etapa 1 vs. Etapa 2)"]
             if dados_relevo is not None:
                 opcoes_vis.extend([
@@ -892,7 +929,7 @@ with tab5:
                 ])
 
             modo_mapa = st.radio(
-                "Modo de visualização do mapa (exibe uma camada limpa por vez):",
+                "Modo de visualização do mapa:",
                 options=opcoes_vis,
                 horizontal=True,
                 key="kmz_modo_mapa",
@@ -901,27 +938,39 @@ with tab5:
             mostrar_linhas_plantio = True
             alinhar_linhas_relevo = (dados_relevo is not None)
             equidistancia_mestra = 10.0
+            area_min_frag = 0.25
 
             if modo_mapa.startswith("Croqui"):
-                mc1, mc2, mc3 = st.columns([1.1, 1.3, 1.6])
+                mc1, mc2, mc3, mc4 = st.columns([1.0, 1.15, 1.0, 1.25])
                 with mc1:
                     mostrar_linhas_plantio = st.checkbox(
-                        "Mostrar linhas-guia de plantio",
+                        "Mostrar linhas-guia",
                         value=True,
                         key="kmz_chk_linhas_guia",
-                        help="Desenha linhas-guia espaçadas de forma limpa para indicar a direção do plantio sem cobrir o satélite.",
+                        help="Desenha linhas-guia espaçadas de forma limpa somente nas zonas aptas.",
                     )
                 with mc2:
                     if dados_relevo is not None and mostrar_linhas_plantio:
                         alinhar_linhas_relevo = st.checkbox(
-                            "Alinhar direção pelo relevo (em nível)",
+                            "Alinhar pelo relevo (nível)",
                             value=True,
                             key="kmz_chk_alinhar_relevo",
-                            help="Orienta automaticamente as linhas de cada talhão na direção perpendicular à queda média do terreno.",
+                            help="Orienta automaticamente as linhas de cada talhão perpendicular à queda média do terreno.",
                         )
                 with mc3:
+                    if dados_relevo is not None and restringir_aptidao_kmz:
+                        area_min_frag = st.number_input(
+                            "Mancha mínima (ha)",
+                            min_value=0.05,
+                            max_value=3.0,
+                            value=0.25,
+                            step=0.05,
+                            key="kmz_min_frag_ha",
+                            help="Descarta retalhos isolados menores que este tamanho (inviáveis de mecanizar/manejar).",
+                        )
+                with mc4:
                     angulo_renques = st.slider(
-                        "Ângulo de recorte da Etapa 1 (graus):",
+                        "Ângulo de recorte Etapa 1 (°):",
                         min_value=0,
                         max_value=180,
                         value=30,
@@ -930,6 +979,7 @@ with tab5:
                     )
             elif modo_mapa.startswith("Relevo"):
                 angulo_renques = float(st.session_state.get("kmz_angulo_linhas", 30))
+                area_min_frag = float(st.session_state.get("kmz_min_frag_ha", 0.25))
                 equidistancia_mestra = st.slider(
                     "Equidistância das curvas de nível (metros de altitude):",
                     min_value=5,
@@ -940,6 +990,7 @@ with tab5:
                 )
             else:
                 angulo_renques = float(st.session_state.get("kmz_angulo_linhas", 30))
+                area_min_frag = float(st.session_state.get("kmz_min_frag_ha", 0.25))
 
             croqui = processar_croqui_fazenda(
                 poligonos=poligonos_kmz,
@@ -952,54 +1003,36 @@ with tab5:
                 mostrar_linhas_plantio=mostrar_linhas_plantio,
                 alinhar_linhas_relevo=alinhar_linhas_relevo,
                 equidistancia_mestra=float(equidistancia_mestra),
+                restringir_por_aptidao=restringir_aptidao_kmz,
+                area_min_fragmento_ha=float(area_min_frag),
             )
 
             if croqui["alertas_talhoes"]:
-                st.warning("**Alertas Agronômicos de Declividade (Satélite):**\n\n" + "\n".join(f"- {a}" for a in croqui["alertas_talhoes"]))
-
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("Perímetro Total (KMZ)", f"{fmt_num(area_perim_tot, 2)} ha" if area_perim_tot > 0 else f"{fmt_num(area_talhoes_tot + area_infra_tot, 2)} ha")
-            k2.metric("Talhões de Plantio", f"{fmt_num(area_talhoes_tot, 2)} ha")
-            k3.metric("Terreiro & Secagem", f"{fmt_num(area_infra_tot, 2)} ha")
-            k4.metric("Mata / Área Remanescente", f"{fmt_num(croqui['area_remanescente_ha'], 2)} ha")
-
-            if dados_relevo is not None and (croqui["area_suave_mde_ha"] + croqui["area_declivosa_mde_ha"]) > 0:
-                s_c1, s_c2 = st.columns([2.2, 1])
-                with s_c1:
-                    st.info(
-                        f"**Relevo estimado nos talhões (Satélite):** "
-                        f"**{fmt_num(croqui['area_suave_mde_ha'], 2)} ha** suaves (0–20%) + "
-                        f"**{fmt_num(croqui['area_declivosa_mde_ha'], 2)} ha** declivosos (>20%)."
-                    )
-                with s_c2:
-                    def _aplicar_areas_relevo(suave_val: float, decl_val: float):
-                        st.session_state["in_suave"] = fmt_num(suave_val, 2)
-                        st.session_state["in_decl"] = fmt_num(decl_val, 2)
-
-                    st.button(
-                        "Aplicar áreas do Relevo no Simulador",
-                        use_container_width=True,
-                        on_click=_aplicar_areas_relevo,
-                        args=(croqui["area_suave_mde_ha"], croqui["area_declivosa_mde_ha"]),
-                        help="Atualiza Área Suave e Área Declivosa na barra lateral com os valores estimados automaticamente.",
-                    )
+                st.warning("**Zoneamento de Aptidão & Restrições de Declividade:**\n\n" + "\n".join(f"- {a}" for a in croqui["alertas_talhoes"]))
 
             st.plotly_chart(croqui["fig"], use_container_width=True)
 
             df_res_kmz = croqui["resumo_df"]
             if not df_res_kmz.empty:
                 df_res_kmz_exibir = df_res_kmz.copy()
-                for col_f2 in ["Área 2D (ha)", "Área Real 3D (ha)", "Etapa 1 Ano 0 (ha)", "Etapa 2 Expansão (ha)", "Investimento Etapa 1 (R$)"]:
+                for col_f2 in [
+                    "Área Total (ha)",
+                    "Área Apta (ha)",
+                    "Inviável / Descart. (ha)",
+                    "Etapa 1 Ano 0 (ha)",
+                    "Etapa 2 Expansão (ha)",
+                    "Investimento Etapa 1 (R$)",
+                ]:
                     if col_f2 in df_res_kmz_exibir.columns:
                         df_res_kmz_exibir[col_f2] = df_res_kmz_exibir[col_f2].apply(lambda x: fmt_num(x, 2))
-                for col_pct in ["Decliv. Média (%)", "Suave 0–20% (%)"]:
+                for col_pct in ["Decliv. Média (%)"]:
                     if col_pct in df_res_kmz_exibir.columns:
                         df_res_kmz_exibir[col_pct] = df_res_kmz_exibir[col_pct].apply(lambda x: fmt_num(x, 1, "%"))
                 st.dataframe(df_res_kmz_exibir, use_container_width=True, hide_index=True)
 
             if croqui["kmz_bytes"]:
                 st.download_button(
-                    label="Baixar Croqui com Linhas de Plantio (.kmz para Google Earth / Celular)",
+                    label="Baixar Croqui com Zonas Aptas e Linhas (.kmz para Google Earth / Celular)",
                     data=croqui["kmz_bytes"],
                     file_name="Croqui_Plantio_Fazenda_Venancio.kmz",
                     mime="application/vnd.google-earth.kmz",
