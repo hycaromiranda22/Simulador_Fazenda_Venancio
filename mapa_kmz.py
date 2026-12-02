@@ -977,6 +977,7 @@ def processar_croqui_fazenda(
     equidistancia_mestra: float = 10.0,
     restringir_por_aptidao: bool = True,
     area_min_fragmento_ha: float = 0.25,
+    campeoes: dict | None = None,
 ) -> dict:
     """
     Gera o mapa interativo em 3 modos limpos (1 camada por vez):
@@ -1032,6 +1033,9 @@ def processar_croqui_fazenda(
     area_decl_mde_tot = 0.0
 
     eh_modo_croqui = modo_mapa.startswith("Croqui")
+    eh_modo_consorcio = modo_mapa.startswith("Consórcio") and bool(campeoes and campeoes.get("consorcio"))
+    eh_modo_divisao = modo_mapa.startswith("Divisão") and bool(campeoes and campeoes.get("divisao_2"))
+    eh_modo_plantio = eh_modo_croqui or eh_modo_consorcio or eh_modo_divisao
     eh_modo_curvas = modo_mapa.startswith("Relevo")
     eh_modo_declive = modo_mapa.startswith("Declividade")
 
@@ -1064,9 +1068,9 @@ def processar_croqui_fazenda(
             )
         itens_kml.append({"nome": p["nome"], "tipo": "perimetro", "geom_m": p["poly_m"], "desc": f"Área Total: {_fmt_pt(p['area_ha'])} ha"})
 
-    # 2. Infraestrutura / Terreiro (visível no Croqui)
+    # 2. Infraestrutura / Terreiro (visível em todos os modos de plantio)
     for idx_i, inf in enumerate(infras):
-        if eh_modo_croqui:
+        if eh_modo_plantio:
             _add_fill_layer(inf["poly_m"], "#FF9800", 0.45)
             lons, lats = _extrair_bordas_wgs84(inf["poly_m"], to_wgs84)
             if lons:
@@ -1105,7 +1109,7 @@ def processar_croqui_fazenda(
     for app_p in apps:
         cfg_a = alocacoes_talhoes.get(app_p["nome"], {})
         nome_app = str(cfg_a.get("nome_exibicao") or app_p["nome"]).strip()
-        if eh_modo_croqui:
+        if eh_modo_plantio:
             _add_fill_layer(app_p["poly_m"], "#2E7D32", 0.44)
             lons_a, lats_a = _extrair_bordas_wgs84(app_p["poly_m"], to_wgs84)
             if lons_a:
@@ -1177,330 +1181,912 @@ def processar_croqui_fazenda(
             "desc": f"Área de Preservação Permanente / Reserva: {_fmt_pt(app_p['area_ha'])} ha",
         })
 
-    # 3. Talhões Produtivos (descontando APP sobreposta + filtro real de aptidão por declividade)
-    legenda_et2_mostrada = False
-    legenda_inapta_mostrada = False
+    # 3A. Modo Automático: Consórcio Campeão (Cenário 3 — sem mexer nos seletores manuais)
+    if eh_modo_consorcio:
+        cons = campeoes["consorcio"]
+        cult_a = cons["cultura_a"]
+        cult_b = cons["cultura_b"]
+        pct_a = max(0.05, min(0.95, float(cons.get("pct_a", 0.5))))
+        pct_b = max(0.05, min(0.95, float(cons.get("pct_b", 1.0 - pct_a))))
+        inv_cons_ha = float(cons.get("inv_ha", 0.0))
+        rel_a = str(cons.get("relevo_a", ""))
+        rel_b = str(cons.get("relevo_b", ""))
+        regra_a = obter_limite_declividade(cult_a, rel_a)
+        regra_b = obter_limite_declividade(cult_b, rel_b)
+        esp_a = obter_espacamento_cultura(cult_a)
+        esp_b = obter_espacamento_cultura(cult_b)
 
-    for idx_t, tal in enumerate(talhoes):
-        cor = cores_etapa1[idx_t % len(cores_etapa1)]
-        cfg_t = alocacoes_talhoes.get(tal["nome"], {})
-        nome_exib = str(cfg_t.get("nome_exibicao") or tal["nome"]).strip()
-        cultura_nome = cfg_t.get("cultura", "(Não plantado)")
-        inv_ha = float(cfg_t.get("inv_ha", 0.0))
-        esp_linha = float(cfg_t.get("esp_linha", 3.0))
-        esp_planta = float(cfg_t.get("esp_planta", 2.0))
-        unidade_mudas = cfg_t.get("unidade", "mudas")
-        sombra_cfg = cfg_t.get("sombra")
-        req_relevo = str(cfg_t.get("relevo", ""))
+        cor_a = "#00C853"  # Verde vibrante = Cultura A
+        cor_b = "#00B0FF"  # Azul vibrante = Cultura B
 
-        # Subtrai automaticamente qualquer zona de APP que esteja dentro ou sobreposta ao talhão
-        area_app_sobreposta_ha = 0.0
-        if not uniao_apps.is_empty:
-            poly_talhao_util = tal["poly_m"].difference(uniao_apps)
-            if not poly_talhao_util.is_valid:
-                poly_talhao_util = poly_talhao_util.buffer(0)
-            area_app_sobreposta_ha = max(0.0, round((tal["poly_m"].area - poly_talhao_util.area) / 10_000.0, 2))
-        else:
-            poly_talhao_util = tal["poly_m"]
+        # Passo 1: recorta cada talhão fora de APP nas zonas aptas de A e B
+        itens_cons = []
+        area_apta_total_cons = 0.0
+        for tal in talhoes:
+            cfg_t = alocacoes_talhoes.get(tal["nome"], {})
+            nome_exib = str(cfg_t.get("nome_exibicao") or tal["nome"]).strip()
+            area_app_sobr = 0.0
+            if not uniao_apps.is_empty:
+                poly_util = tal["poly_m"].difference(uniao_apps)
+                if not poly_util.is_valid:
+                    poly_util = poly_util.buffer(0)
+                area_app_sobr = max(0.0, round((tal["poly_m"].area - poly_util.area) / 10_000.0, 2))
+            else:
+                poly_util = tal["poly_m"]
 
-        info_rel = analisar_relevo_talhao(poly_talhao_util, dados_relevo, req_relevo)
-        if info_rel is not None:
-            area_suave_mde_tot += info_rel["area_suave_ha"]
-            area_decl_mde_tot += info_rel["area_declivosa_ha"]
+            info_rel = analisar_relevo_talhao(poly_util, dados_relevo)
+            if info_rel is not None:
+                area_suave_mde_tot += info_rel["area_suave_ha"]
+                area_decl_mde_tot += info_rel["area_declivosa_ha"]
 
-        fator_3d_tal = info_rel["fator_3d"] if info_rel else 1.0
-        angulo_linhas_tal = (
-            info_rel["angulo_nivel_ideal"]
-            if (alinhar_linhas_relevo and info_rel is not None)
-            else angulo_linhas
-        )
+            if poly_util.is_empty or poly_util.area < 100.0:
+                itens_cons.append({
+                    "tal": tal, "nome": nome_exib, "info_rel": info_rel,
+                    "geom_a": Polygon(), "geom_b": Polygon(), "geom_inapta": Polygon(),
+                    "area_app_sobr": area_app_sobr, "regra_txt": "Bloqueado por APP",
+                })
+                continue
 
-        hover_rel = ""
-        if info_rel:
-            hover_rel = (
-                f"<br>Decliv. Média Talhão: {_fmt_pt(info_rel['decl_media'], 1)}% | Suave (0–20%): {_fmt_pt(info_rel['pct_suave'], 0)}%"
-                f"<br>Face Solar: {info_rel['face']}"
-            )
-
-        # Nos modos Relevo ou Declividade, desenha apenas o contorno branco limpo do talhão
-        if eh_modo_curvas or eh_modo_declive:
-            lons, lats = _extrair_bordas_wgs84(tal["poly_m"], to_wgs84)
-            if lons:
-                fig.add_trace(
-                    _TraceMapa(
-                        lon=lons,
-                        lat=lats,
-                        mode="lines",
-                        line=dict(color="#FFFFFF", width=2.2),
-                        name=f"{nome_exib} ({_fmt_pt(tal['area_ha'])} ha)",
-                        hovertemplate=f"<b>{nome_exib}</b> ({cultura_nome})<br>Área Total: {_fmt_pt(tal['area_ha'])} ha{hover_rel}<extra></extra>",
+            if dados_relevo is not None and restringir_por_aptidao:
+                if regra_a["max_decl_pct"] == regra_b["max_decl_pct"]:
+                    geom_apta, geom_inapta, info_apt = filtrar_zonas_aptas_talhao(
+                        poly_util, dados_relevo, cult_a, rel_a, area_min_fragmento_ha=area_min_fragmento_ha
                     )
+                    geom_a_m, geom_b_m = fatiar_poligono_por_area(geom_apta, geom_apta.area * pct_a, angulo_linhas)
+                    regra_txt = info_apt["regra"]
+                else:
+                    # Consórcio misto: uma cultura exige 0–20% e a outra suporta 0–45%
+                    a_eh_suave = regra_a["max_decl_pct"] < regra_b["max_decl_pct"]
+                    geom_suave_m, _, _ = filtrar_zonas_aptas_talhao(
+                        poly_util, dados_relevo,
+                        cult_a if a_eh_suave else cult_b,
+                        "Suave (0-20%)",
+                        area_min_fragmento_ha=area_min_fragmento_ha,
+                    )
+                    geom_45_m, _, _ = filtrar_zonas_aptas_talhao(
+                        poly_util, dados_relevo,
+                        cult_b if a_eh_suave else cult_a,
+                        "Declivoso/Suave",
+                        area_min_fragmento_ha=area_min_fragmento_ha,
+                    )
+                    uniao_apta = unary_union([g for g in (geom_suave_m, geom_45_m) if not g.is_empty])
+                    if not uniao_apta.is_valid:
+                        uniao_apta = uniao_apta.buffer(0)
+                    pct_s_alvo = pct_a if a_eh_suave else pct_b
+                    area_s_alvo = uniao_apta.area * pct_s_alvo
+                    if not geom_suave_m.is_empty and geom_suave_m.area > area_s_alvo:
+                        g_suave_escolhida, _ = fatiar_poligono_por_area(geom_suave_m, area_s_alvo, angulo_linhas)
+                    else:
+                        g_suave_escolhida = geom_suave_m
+                    g_decl_escolhida = uniao_apta.difference(g_suave_escolhida) if not g_suave_escolhida.is_empty else uniao_apta
+                    if not g_decl_escolhida.is_valid:
+                        g_decl_escolhida = g_decl_escolhida.buffer(0)
+                    geom_a_m, geom_b_m = (g_suave_escolhida, g_decl_escolhida) if a_eh_suave else (g_decl_escolhida, g_suave_escolhida)
+                    geom_inapta = poly_util.difference(uniao_apta) if not uniao_apta.is_empty else poly_util
+                    if not geom_inapta.is_valid:
+                        geom_inapta = geom_inapta.buffer(0)
+                    regra_txt = "Misto (0–20% / 0–45%)"
+            else:
+                geom_a_m, geom_b_m = fatiar_poligono_por_area(poly_util, poly_util.area * pct_a, angulo_linhas)
+                geom_inapta = Polygon()
+                regra_txt = f"{regra_a['rotulo']} (sem recorte)"
+
+            area_apta_tal = (geom_a_m.area + geom_b_m.area) / 10_000.0
+            area_apta_total_cons += area_apta_tal
+            itens_cons.append({
+                "tal": tal, "nome": nome_exib, "info_rel": info_rel,
+                "geom_a": geom_a_m, "geom_b": geom_b_m, "geom_inapta": geom_inapta,
+                "area_app_sobr": area_app_sobr, "regra_txt": regra_txt,
+            })
+
+        # Passo 2: escala proporcional da Etapa 1 (mantém Cultura A e Cultura B visíveis juntas no Ano 0)
+        custo_total_cons = area_apta_total_cons * inv_cons_ha
+        if limitar_etapa1 and inv_cons_ha > 0 and custo_total_cons > cap_fin_ano0:
+            fator_orc_cons = max(0.0, min(1.0, cap_fin_ano0 / custo_total_cons))
+        else:
+            fator_orc_cons = 1.0
+
+        tot_et1_a_ha = sum((it["geom_a"].area / 10_000.0) * fator_orc_cons for it in itens_cons)
+        tot_et1_b_ha = sum((it["geom_b"].area / 10_000.0) * fator_orc_cons for it in itens_cons)
+
+        leg_a_ok = leg_b_ok = leg_et2_ok = leg_inap_ok = False
+        for it in itens_cons:
+            tal = it["tal"]
+            nome_exib = it["nome"]
+            info_rel = it["info_rel"]
+            geom_a_m, geom_b_m, geom_inapta = it["geom_a"], it["geom_b"], it["geom_inapta"]
+            area_app_sobr = it["area_app_sobr"]
+            regra_txt = it["regra_txt"]
+
+            area_a_apta = geom_a_m.area / 10_000.0
+            area_b_apta = geom_b_m.area / 10_000.0
+            area_apta_ha = round(area_a_apta + area_b_apta, 2)
+            area_inapta_decl_ha = round(geom_inapta.area / 10_000.0, 2) if not geom_inapta.is_empty else 0.0
+            area_inapta_ha = round(area_inapta_decl_ha + area_app_sobr, 2)
+
+            if area_apta_ha <= 0:
+                alertas_talhoes.append(
+                    f"**{nome_exib} (Consórcio {cons['nome']}):** 100% inviável ou bloqueado por APP/declividade ({regra_txt})."
+                )
+            elif area_inapta_ha >= 0.15:
+                alertas_talhoes.append(
+                    f"**{nome_exib} ({cons['nome']}):** **{_fmt_pt(area_apta_ha)} ha** aptos de {_fmt_pt(tal['area_ha'])} ha; "
+                    f"**{_fmt_pt(area_inapta_ha)} ha** excluídos por APP/declive/retalho."
                 )
 
-        if cultura_nome == "(Não plantado)":
-            if eh_modo_croqui:
-                _add_fill_layer(poly_talhao_util, "#94A3B8", 0.22)
-                lons, lats = _extrair_bordas_wgs84(poly_talhao_util, to_wgs84)
+            et1_a, et2_a = fatiar_poligono_por_area(geom_a_m, geom_a_m.area * fator_orc_cons, angulo_linhas)
+            et1_b, et2_b = fatiar_poligono_por_area(geom_b_m, geom_b_m.area * fator_orc_cons, angulo_linhas)
+            et2_list = [g for g in (et2_a, et2_b) if not g.is_empty and g.area > 100.0]
+            et2_uniao = unary_union(et2_list) if et2_list else Polygon()
+
+            ha_et1_a = round(et1_a.area / 10_000.0, 2) if not et1_a.is_empty else 0.0
+            ha_et1_b = round(et1_b.area / 10_000.0, 2) if not et1_b.is_empty else 0.0
+            ha_et1_tot = round(ha_et1_a + ha_et1_b, 2)
+            ha_et2_tot = max(0.0, round(area_apta_ha - ha_et1_tot, 2))
+
+            ang_tal = (
+                info_rel["angulo_nivel_ideal"]
+                if (alinhar_linhas_relevo and info_rel is not None)
+                else angulo_linhas
+            )
+            f3d_a = (analisar_relevo_talhao(et1_a, dados_relevo) or {}).get("fator_3d", 1.0) if (dados_relevo is not None and not et1_a.is_empty) else 1.0
+            f3d_b = (analisar_relevo_talhao(et1_b, dados_relevo) or {}).get("fator_3d", 1.0) if (dados_relevo is not None and not et1_b.is_empty) else 1.0
+
+            linhas_a, mudas_a, _, _ = gerar_linhas_plantio(et1_a, esp_a["esp_linha"], esp_a["esp_planta"], ang_tal, fator_3d=f3d_a, max_linhas_tela=14)
+            linhas_b, mudas_b, _, _ = gerar_linhas_plantio(et1_b, esp_b["esp_linha"], esp_b["esp_planta"], ang_tal, fator_3d=f3d_b, max_linhas_tela=14)
+
+            # Desenha Inviável
+            if not geom_inapta.is_empty and area_inapta_decl_ha >= 0.05:
+                _add_fill_layer(geom_inapta, "#EF5350", 0.24)
+                li_x, li_y = _extrair_bordas_wgs84(geom_inapta, to_wgs84)
+                if li_x:
+                    fig.add_trace(_TraceMapa(
+                        lon=li_x, lat=li_y, mode="lines",
+                        line=dict(color="rgba(239, 83, 80, 0.85)", width=1.5),
+                        name="Inviável p/ Consórcio (Declive / Retalho)",
+                        showlegend=(not leg_inap_ok),
+                        hovertemplate=f"<b>{nome_exib} — Inviável ({cons['nome']})</b><br>Excluído: {_fmt_pt(area_inapta_decl_ha)} ha<extra></extra>",
+                    ))
+                    leg_inap_ok = True
+
+            # Desenha Etapa 1 — Cultura A (Verde)
+            if not et1_a.is_empty and ha_et1_a > 0.02:
+                _add_fill_layer(et1_a, cor_a, 0.40)
+                la_x, la_y = _extrair_bordas_wgs84(et1_a, to_wgs84)
+                if la_x:
+                    fig.add_trace(_TraceMapa(
+                        lon=la_x, lat=la_y, mode="lines",
+                        line=dict(color=cor_a, width=2.6),
+                        name=f"Consórcio • {cult_a} ({int(round(pct_a * 100))}% — {_fmt_pt(tot_et1_a_ha)} ha)",
+                        showlegend=(not leg_a_ok),
+                        hovertemplate=(
+                            f"<b>{nome_exib} — Consórcio Campeão ({cult_a})</b><br>"
+                            f"Etapa 1: {_fmt_pt(ha_et1_a)} ha | Est.: {mudas_a:,}".replace(",", ".") + f" {esp_a['unidade']}<extra></extra>"
+                        ),
+                    ))
+                    leg_a_ok = True
+                hlon, hlat = _pontos_hover_wgs84(et1_a, to_wgs84)
+                if hlon:
+                    fig.add_trace(_TraceMapa(
+                        lon=hlon, lat=hlat, mode="markers",
+                        marker=dict(size=16, color=cor_a, opacity=0.01), showlegend=False,
+                        hovertemplate=(
+                            f"<b>{nome_exib} — Consórcio Campeão ({cult_a})</b><br>"
+                            f"Etapa 1: {_fmt_pt(ha_et1_a)} ha | Est.: {mudas_a:,}".replace(",", ".") + f" {esp_a['unidade']}<extra></extra>"
+                        ),
+                    ))
+
+            # Desenha Etapa 1 — Cultura B (Azul)
+            if not et1_b.is_empty and ha_et1_b > 0.02:
+                _add_fill_layer(et1_b, cor_b, 0.40)
+                lb_x, lb_y = _extrair_bordas_wgs84(et1_b, to_wgs84)
+                if lb_x:
+                    fig.add_trace(_TraceMapa(
+                        lon=lb_x, lat=lb_y, mode="lines",
+                        line=dict(color=cor_b, width=2.6),
+                        name=f"Consórcio • {cult_b} ({int(round(pct_b * 100))}% — {_fmt_pt(tot_et1_b_ha)} ha)",
+                        showlegend=(not leg_b_ok),
+                        hovertemplate=(
+                            f"<b>{nome_exib} — Consórcio Campeão ({cult_b})</b><br>"
+                            f"Etapa 1: {_fmt_pt(ha_et1_b)} ha | Est.: {mudas_b:,}".replace(",", ".") + f" {esp_b['unidade']}<extra></extra>"
+                        ),
+                    ))
+                    leg_b_ok = True
+                hlon, hlat = _pontos_hover_wgs84(et1_b, to_wgs84)
+                if hlon:
+                    fig.add_trace(_TraceMapa(
+                        lon=hlon, lat=hlat, mode="markers",
+                        marker=dict(size=16, color=cor_b, opacity=0.01), showlegend=False,
+                        hovertemplate=(
+                            f"<b>{nome_exib} — Consórcio Campeão ({cult_b})</b><br>"
+                            f"Etapa 1: {_fmt_pt(ha_et1_b)} ha | Est.: {mudas_b:,}".replace(",", ".") + f" {esp_b['unidade']}<extra></extra>"
+                        ),
+                    ))
+
+            # Desenha Etapa 2 (Expansão Apta — Cinza)
+            if not et2_uniao.is_empty and ha_et2_tot > 0.02:
+                _add_fill_layer(et2_uniao, "#E2E8F0", 0.22)
+                l2_x, l2_y = _extrair_bordas_wgs84(et2_uniao, to_wgs84)
+                if l2_x:
+                    fig.add_trace(_TraceMapa(
+                        lon=l2_x, lat=l2_y, mode="lines",
+                        line=dict(color="#CBD5E1", width=1.8),
+                        name="Etapa 2 • Expansão Apta (Cinza)",
+                        showlegend=(not leg_et2_ok),
+                        hovertemplate=f"<b>{nome_exib} — Etapa 2 ({cons['nome']})</b><br>Expansão Apta: {_fmt_pt(ha_et2_tot)} ha<extra></extra>",
+                    ))
+                    leg_et2_ok = True
+
+            # Linhas-guia limpas sobre Etapa 1
+            if mostrar_linhas_plantio and (linhas_a or linhas_b):
+                all_lons, all_lats = [], []
+                for seg in (linhas_a + linhas_b):
+                    seg_wgs = transform(to_wgs84, seg)
+                    xs, ys = seg_wgs.xy
+                    all_lons.extend(list(xs) + [None])
+                    all_lats.extend(list(ys) + [None])
+                fig.add_trace(_TraceMapa(
+                    lon=all_lons, lat=all_lats, mode="lines",
+                    line=dict(color="rgba(255, 255, 255, 0.70)", width=1.1),
+                    showlegend=False, hoverinfo="skip",
+                ))
+
+            partes_mudas = []
+            if mudas_a > 0:
+                partes_mudas.append(f"{mudas_a:,}".replace(",", ".") + f" {esp_a['unidade']}")
+            if mudas_b > 0:
+                partes_mudas.append(f"{mudas_b:,}".replace(",", ".") + f" {esp_b['unidade']}")
+            txt_mudas_c = " + ".join(partes_mudas) if partes_mudas else "0"
+
+            linha_c = {
+                "Zona / Polígono": nome_exib,
+                "Cultura Alocada": f"{cult_a} ({_fmt_pt(ha_et1_a)} ha) + {cult_b} ({_fmt_pt(ha_et1_b)} ha)",
+                "Área Total (ha)": tal["area_ha"],
+                "Área Apta (ha)": area_apta_ha,
+                "Inviável / APP (ha)": area_inapta_ha,
+                "Etapa 1 Ano 0 (ha)": ha_et1_tot,
+                "Etapa 2 Expansão (ha)": ha_et2_tot,
+                "Mudas / Plantas Est.": txt_mudas_c,
+                "Investimento Etapa 1 (R$)": round(ha_et1_tot * inv_cons_ha, 2),
+            }
+            if dados_relevo is not None:
+                linha_c["Decliv. Média (%)"] = info_rel["decl_media"] if info_rel else 0.0
+                linha_c["Face Solar"] = info_rel["face"] if info_rel else "-"
+                linha_c["Regra de Relevo"] = regra_txt
+            resumo_linhas.append(linha_c)
+
+            if not et1_a.is_empty and ha_et1_a > 0.02:
+                itens_kml.append({"nome": f"{nome_exib} - Consórcio {cult_a} (Etapa 1)", "tipo": "etapa1", "geom_m": et1_a, "desc": f"{cult_a} | {_fmt_pt(ha_et1_a)} ha"})
+            if not et1_b.is_empty and ha_et1_b > 0.02:
+                itens_kml.append({"nome": f"{nome_exib} - Consórcio {cult_b} (Etapa 1)", "tipo": "etapa1_b", "geom_m": et1_b, "desc": f"{cult_b} | {_fmt_pt(ha_et1_b)} ha"})
+            if not et2_uniao.is_empty and ha_et2_tot > 0.02:
+                itens_kml.append({"nome": f"{nome_exib} - Consórcio Expansão Etapa 2", "tipo": "etapa2", "geom_m": et2_uniao, "desc": f"Expansão Apta: {_fmt_pt(ha_et2_tot)} ha"})
+            if not geom_inapta.is_empty and area_inapta_decl_ha >= 0.05:
+                itens_kml.append({"nome": f"{nome_exib} - Inviável ({cons['nome']})", "tipo": "inapta", "geom_m": geom_inapta, "desc": f"Excluído: {_fmt_pt(area_inapta_decl_ha)} ha"})
+            if linhas_a or linhas_b:
+                itens_kml.append({"nome": f"Linhas Guia - {nome_exib} ({cons['nome']})", "tipo": "linhas", "geom_m": MultiLineString(linhas_a + linhas_b), "desc": txt_mudas_c})
+
+    # 3B. Modo Automático: Divisão em 2 Culturas (Cenário 2 — Cultura Suave 0–20% + Cultura Declivosa 20–45%)
+    elif eh_modo_divisao:
+        div = campeoes["divisao_2"]
+        cult_s = div["cultura_suave"]
+        cult_d = div["cultura_decl"]
+        inv_s_ha = float(div.get("inv_ha_suave", 0.0))
+        inv_d_ha = float(div.get("inv_ha_decl", 0.0))
+        pct_s_barra = float(div.get("pct_suave_barra", 0.5))
+        if pct_s_barra <= 0.0 or pct_s_barra >= 1.0:
+            pct_s_barra = max(0.0, min(1.0, pct_s_barra))
+        esp_s = obter_espacamento_cultura(cult_s)
+        esp_d = obter_espacamento_cultura(cult_d)
+
+        cor_s = "#00C853"  # Verde = Zona Suave (0–20%)
+        cor_d = "#00B0FF"  # Azul = Zona Declivosa (20–45%)
+
+        itens_div = []
+        custo_total_div = 0.0
+        tot_suave_apta_all = 0.0
+        tot_decl_apta_all = 0.0
+
+        for tal in talhoes:
+            cfg_t = alocacoes_talhoes.get(tal["nome"], {})
+            nome_exib = str(cfg_t.get("nome_exibicao") or tal["nome"]).strip()
+            area_app_sobr = 0.0
+            if not uniao_apps.is_empty:
+                poly_util = tal["poly_m"].difference(uniao_apps)
+                if not poly_util.is_valid:
+                    poly_util = poly_util.buffer(0)
+                area_app_sobr = max(0.0, round((tal["poly_m"].area - poly_util.area) / 10_000.0, 2))
+            else:
+                poly_util = tal["poly_m"]
+
+            info_rel = analisar_relevo_talhao(poly_util, dados_relevo)
+            if info_rel is not None:
+                area_suave_mde_tot += info_rel["area_suave_ha"]
+                area_decl_mde_tot += info_rel["area_declivosa_ha"]
+
+            if poly_util.is_empty or poly_util.area < 100.0:
+                itens_div.append({
+                    "tal": tal, "nome": nome_exib, "info_rel": info_rel,
+                    "geom_s": Polygon(), "geom_d": Polygon(), "geom_inapta": Polygon(),
+                    "area_app_sobr": area_app_sobr,
+                })
+                continue
+
+            if dados_relevo is not None:
+                if restringir_por_aptidao:
+                    # Suave (0–20%) filtrado com largura mínima mecanizável + mancha mínima
+                    geom_s_m, _, _ = filtrar_zonas_aptas_talhao(
+                        poly_util, dados_relevo, cult_s, "Suave (0-20%)",
+                        area_min_fragmento_ha=area_min_fragmento_ha,
+                    )
+                    resto_m = poly_util.difference(geom_s_m) if not geom_s_m.is_empty else poly_util
+                    if not resto_m.is_valid:
+                        resto_m = resto_m.buffer(0)
+                    # Declivoso (20–45%) no restante do talhão (descartando >45% e retalhos < mancha mínima)
+                    geom_d_m, _, _ = filtrar_zonas_aptas_talhao(
+                        resto_m, dados_relevo, cult_d, "Declivoso/Suave",
+                        area_min_fragmento_ha=area_min_fragmento_ha,
+                    )
+                else:
+                    # Mesmo sem filtro de retalhos, separa 0–20% de >20% pelo relevo de satélite
+                    x_m_g, y_m_g = dados_relevo["x_m"], dados_relevo["y_m"]
+                    dx_g, dy_g = dados_relevo["dx_m"], dados_relevo["dy_m"]
+                    suav_g = max(6.0, 0.85 * max(dx_g, dy_g))
+                    mask_s_raw = np.isfinite(dados_relevo["decliv_pct"]) & (dados_relevo["decliv_pct"] <= 20.0)
+                    geom_s_m = poly_util.intersection(_mascara_para_poligono(mask_s_raw, x_m_g, y_m_g, dx_g, dy_g, suavizar_m=suav_g))
+                    if not geom_s_m.is_valid:
+                        geom_s_m = geom_s_m.buffer(0)
+                    geom_d_m = poly_util.difference(geom_s_m) if not geom_s_m.is_empty else poly_util
+                    if not geom_d_m.is_valid:
+                        geom_d_m = geom_d_m.buffer(0)
+
+                aptas_list = [g for g in (geom_s_m, geom_d_m) if not g.is_empty]
+                geom_inapta = poly_util.difference(unary_union(aptas_list)) if aptas_list else poly_util
+                if not geom_inapta.is_valid:
+                    geom_inapta = geom_inapta.buffer(0)
+            else:
+                geom_s_m, geom_d_m = fatiar_poligono_por_area(poly_util, poly_util.area * pct_s_barra, angulo_linhas)
+                geom_inapta = Polygon()
+
+            ha_s_apta = geom_s_m.area / 10_000.0
+            ha_d_apta = geom_d_m.area / 10_000.0
+            tot_suave_apta_all += ha_s_apta
+            tot_decl_apta_all += ha_d_apta
+            custo_total_div += (ha_s_apta * inv_s_ha) + (ha_d_apta * inv_d_ha)
+
+            itens_div.append({
+                "tal": tal, "nome": nome_exib, "info_rel": info_rel,
+                "geom_s": geom_s_m, "geom_d": geom_d_m, "geom_inapta": geom_inapta,
+                "area_app_sobr": area_app_sobr,
+            })
+
+        if limitar_etapa1 and custo_total_div > cap_fin_ano0 and custo_total_div > 0:
+            fator_orc_div = max(0.0, min(1.0, cap_fin_ano0 / custo_total_div))
+        else:
+            fator_orc_div = 1.0
+
+        tot_et1_s_ha = tot_suave_apta_all * fator_orc_div
+        tot_et1_d_ha = tot_decl_apta_all * fator_orc_div
+
+        if dados_relevo is not None:
+            if tot_suave_apta_all < 0.05 and tot_decl_apta_all > 0.05:
+                alertas_talhoes.append(
+                    f"Nenhuma mancha suave (0–20%) viável foi encontrada nos talhões para **{cult_s}**; "
+                    f"toda a área apta (20–45%) foi alocada para **{cult_d}**."
+                )
+            elif tot_decl_apta_all < 0.05 and tot_suave_apta_all > 0.05:
+                alertas_talhoes.append(
+                    f"Os talhões são predominantemente suaves (0–20%); toda a área apta foi alocada para **{cult_s}**."
+                )
+
+        leg_s_ok = leg_d_ok = leg_et2_ok = leg_inap_ok = False
+        for it in itens_div:
+            tal = it["tal"]
+            nome_exib = it["nome"]
+            info_rel = it["info_rel"]
+            geom_s_m, geom_d_m, geom_inapta = it["geom_s"], it["geom_d"], it["geom_inapta"]
+            area_app_sobr = it["area_app_sobr"]
+
+            ha_s_apta = round(geom_s_m.area / 10_000.0, 2) if not geom_s_m.is_empty else 0.0
+            ha_d_apta = round(geom_d_m.area / 10_000.0, 2) if not geom_d_m.is_empty else 0.0
+            area_inapta_decl_ha = round(geom_inapta.area / 10_000.0, 2) if not geom_inapta.is_empty else 0.0
+
+            et1_s, et2_s = fatiar_poligono_por_area(geom_s_m, geom_s_m.area * fator_orc_div, angulo_linhas)
+            et1_d, et2_d = fatiar_poligono_por_area(geom_d_m, geom_d_m.area * fator_orc_div, angulo_linhas)
+            et2_list = [g for g in (et2_s, et2_d) if not g.is_empty and g.area > 100.0]
+            et2_uniao = unary_union(et2_list) if et2_list else Polygon()
+
+            ha_et1_s = round(et1_s.area / 10_000.0, 2) if not et1_s.is_empty else 0.0
+            ha_et2_s = max(0.0, round(ha_s_apta - ha_et1_s, 2))
+            ha_et1_d = round(et1_d.area / 10_000.0, 2) if not et1_d.is_empty else 0.0
+            ha_et2_d = max(0.0, round(ha_d_apta - ha_et1_d, 2))
+            ha_et2_tot = round(ha_et2_s + ha_et2_d, 2)
+
+            ang_tal = (
+                info_rel["angulo_nivel_ideal"]
+                if (alinhar_linhas_relevo and info_rel is not None)
+                else angulo_linhas
+            )
+            info_s = analisar_relevo_talhao(et1_s, dados_relevo) if (dados_relevo is not None and not et1_s.is_empty) else None
+            info_d = analisar_relevo_talhao(et1_d, dados_relevo) if (dados_relevo is not None and not et1_d.is_empty) else None
+            f3d_s = info_s["fator_3d"] if info_s else 1.0
+            f3d_d = info_d["fator_3d"] if info_d else 1.0
+
+            linhas_s, mudas_s, _, _ = gerar_linhas_plantio(et1_s, esp_s["esp_linha"], esp_s["esp_planta"], ang_tal, fator_3d=f3d_s, max_linhas_tela=14)
+            linhas_d, mudas_d, _, _ = gerar_linhas_plantio(et1_d, esp_d["esp_linha"], esp_d["esp_planta"], ang_tal, fator_3d=f3d_d, max_linhas_tela=14)
+
+            # Desenha Inviável (>45% / Retalho)
+            if not geom_inapta.is_empty and area_inapta_decl_ha >= 0.05:
+                _add_fill_layer(geom_inapta, "#EF5350", 0.24)
+                li_x, li_y = _extrair_bordas_wgs84(geom_inapta, to_wgs84)
+                if li_x:
+                    fig.add_trace(_TraceMapa(
+                        lon=li_x, lat=li_y, mode="lines",
+                        line=dict(color="rgba(239, 83, 80, 0.85)", width=1.5),
+                        name="Inviável (>45% / Retalho)",
+                        showlegend=(not leg_inap_ok),
+                        hovertemplate=f"<b>{nome_exib} — Inviável (>45% ou Retalho)</b><br>Excluído: {_fmt_pt(area_inapta_decl_ha)} ha<extra></extra>",
+                    ))
+                    leg_inap_ok = True
+
+            # Desenha Etapa 1 — Zona Suave (0–20%) = Cultura Suave (Verde)
+            if not et1_s.is_empty and ha_et1_s > 0.02:
+                _add_fill_layer(et1_s, cor_s, 0.40)
+                ls_x, ls_y = _extrair_bordas_wgs84(et1_s, to_wgs84)
+                if ls_x:
+                    fig.add_trace(_TraceMapa(
+                        lon=ls_x, lat=ls_y, mode="lines",
+                        line=dict(color=cor_s, width=2.6),
+                        name=f"Suave (0–20%) • {cult_s} ({_fmt_pt(tot_et1_s_ha)} ha)",
+                        showlegend=(not leg_s_ok),
+                        hovertemplate=(
+                            f"<b>{nome_exib} — Zona Suave (0–20%)</b><br>Cultura Campeã: {cult_s}<br>"
+                            f"Etapa 1: {_fmt_pt(ha_et1_s)} ha | Est.: {mudas_s:,}".replace(",", ".") + f" {esp_s['unidade']}<extra></extra>"
+                        ),
+                    ))
+                    leg_s_ok = True
+                hlon, hlat = _pontos_hover_wgs84(et1_s, to_wgs84)
+                if hlon:
+                    fig.add_trace(_TraceMapa(
+                        lon=hlon, lat=hlat, mode="markers",
+                        marker=dict(size=16, color=cor_s, opacity=0.01), showlegend=False,
+                        hovertemplate=(
+                            f"<b>{nome_exib} — Zona Suave (0–20%)</b><br>Cultura Campeã: {cult_s}<br>"
+                            f"Etapa 1: {_fmt_pt(ha_et1_s)} ha | Est.: {mudas_s:,}".replace(",", ".") + f" {esp_s['unidade']}<extra></extra>"
+                        ),
+                    ))
+
+            # Desenha Etapa 1 — Zona Declivosa (20–45%) = Cultura Declivosa (Azul)
+            if not et1_d.is_empty and ha_et1_d > 0.02:
+                _add_fill_layer(et1_d, cor_d, 0.40)
+                ld_x, ld_y = _extrair_bordas_wgs84(et1_d, to_wgs84)
+                if ld_x:
+                    fig.add_trace(_TraceMapa(
+                        lon=ld_x, lat=ld_y, mode="lines",
+                        line=dict(color=cor_d, width=2.6),
+                        name=f"Declivoso (20–45%) • {cult_d} ({_fmt_pt(tot_et1_d_ha)} ha)",
+                        showlegend=(not leg_d_ok),
+                        hovertemplate=(
+                            f"<b>{nome_exib} — Zona Declivosa (20–45%)</b><br>Cultura Campeã: {cult_d}<br>"
+                            f"Etapa 1: {_fmt_pt(ha_et1_d)} ha | Est.: {mudas_d:,}".replace(",", ".") + f" {esp_d['unidade']}<extra></extra>"
+                        ),
+                    ))
+                    leg_d_ok = True
+                hlon, hlat = _pontos_hover_wgs84(et1_d, to_wgs84)
+                if hlon:
+                    fig.add_trace(_TraceMapa(
+                        lon=hlon, lat=hlat, mode="markers",
+                        marker=dict(size=16, color=cor_d, opacity=0.01), showlegend=False,
+                        hovertemplate=(
+                            f"<b>{nome_exib} — Zona Declivosa (20–45%)</b><br>Cultura Campeã: {cult_d}<br>"
+                            f"Etapa 1: {_fmt_pt(ha_et1_d)} ha | Est.: {mudas_d:,}".replace(",", ".") + f" {esp_d['unidade']}<extra></extra>"
+                        ),
+                    ))
+
+            # Desenha Etapa 2 (Expansão Apta — Cinza)
+            if not et2_uniao.is_empty and ha_et2_tot > 0.02:
+                _add_fill_layer(et2_uniao, "#E2E8F0", 0.22)
+                l2_x, l2_y = _extrair_bordas_wgs84(et2_uniao, to_wgs84)
+                if l2_x:
+                    fig.add_trace(_TraceMapa(
+                        lon=l2_x, lat=l2_y, mode="lines",
+                        line=dict(color="#CBD5E1", width=1.8),
+                        name="Etapa 2 • Expansão Apta (Cinza)",
+                        showlegend=(not leg_et2_ok),
+                        hovertemplate=f"<b>{nome_exib} — Etapa 2 (Divisão 2 Culturas)</b><br>Expansão Apta: {_fmt_pt(ha_et2_tot)} ha<extra></extra>",
+                    ))
+                    leg_et2_ok = True
+
+            # Linhas-guia limpas sobre Etapa 1
+            if mostrar_linhas_plantio and (linhas_s or linhas_d):
+                all_lons, all_lats = [], []
+                for seg in (linhas_s + linhas_d):
+                    seg_wgs = transform(to_wgs84, seg)
+                    xs, ys = seg_wgs.xy
+                    all_lons.extend(list(xs) + [None])
+                    all_lats.extend(list(ys) + [None])
+                fig.add_trace(_TraceMapa(
+                    lon=all_lons, lat=all_lats, mode="lines",
+                    line=dict(color="rgba(255, 255, 255, 0.70)", width=1.1),
+                    showlegend=False, hoverinfo="skip",
+                ))
+
+            # Linhas da tabela resumo (1 por faixa presente no talhão)
+            if ha_s_apta > 0.02:
+                txt_ms = f"{mudas_s:,}".replace(",", ".") + f" {esp_s['unidade']}" if mudas_s > 0 else "0"
+                ls_row = {
+                    "Zona / Polígono": f"{nome_exib} (Suave 0–20%)",
+                    "Cultura Alocada": cult_s,
+                    "Área Total (ha)": ha_s_apta,
+                    "Área Apta (ha)": ha_s_apta,
+                    "Inviável / APP (ha)": 0.0,
+                    "Etapa 1 Ano 0 (ha)": ha_et1_s,
+                    "Etapa 2 Expansão (ha)": ha_et2_s,
+                    "Mudas / Plantas Est.": txt_ms,
+                    "Investimento Etapa 1 (R$)": round(ha_et1_s * inv_s_ha, 2),
+                }
+                if dados_relevo is not None:
+                    ls_row["Decliv. Média (%)"] = info_s["decl_media"] if info_s else (info_rel["decl_media"] if info_rel else 0.0)
+                    ls_row["Face Solar"] = info_s["face"] if info_s else (info_rel["face"] if info_rel else "-")
+                    ls_row["Regra de Relevo"] = "Suave (0–20%)"
+                resumo_linhas.append(ls_row)
+                if not et1_s.is_empty:
+                    itens_kml.append({"nome": f"{nome_exib} - Suave {cult_s} (Etapa 1)", "tipo": "etapa1", "geom_m": et1_s, "desc": f"{cult_s} | {_fmt_pt(ha_et1_s)} ha | {txt_ms}"})
+
+            if ha_d_apta > 0.02:
+                txt_md = f"{mudas_d:,}".replace(",", ".") + f" {esp_d['unidade']}" if mudas_d > 0 else "0"
+                ld_row = {
+                    "Zona / Polígono": f"{nome_exib} (Declivoso 20–45%)",
+                    "Cultura Alocada": cult_d,
+                    "Área Total (ha)": ha_d_apta,
+                    "Área Apta (ha)": ha_d_apta,
+                    "Inviável / APP (ha)": round(area_inapta_decl_ha + area_app_sobr, 2),
+                    "Etapa 1 Ano 0 (ha)": ha_et1_d,
+                    "Etapa 2 Expansão (ha)": ha_et2_d,
+                    "Mudas / Plantas Est.": txt_md,
+                    "Investimento Etapa 1 (R$)": round(ha_et1_d * inv_d_ha, 2),
+                }
+                if dados_relevo is not None:
+                    ld_row["Decliv. Média (%)"] = info_d["decl_media"] if info_d else (info_rel["decl_media"] if info_rel else 0.0)
+                    ld_row["Face Solar"] = info_d["face"] if info_d else (info_rel["face"] if info_rel else "-")
+                    ld_row["Regra de Relevo"] = "Declivoso (20–45%)"
+                resumo_linhas.append(ld_row)
+                if not et1_d.is_empty:
+                    itens_kml.append({"nome": f"{nome_exib} - Declivoso {cult_d} (Etapa 1)", "tipo": "etapa1_b", "geom_m": et1_d, "desc": f"{cult_d} | {_fmt_pt(ha_et1_d)} ha | {txt_md}"})
+
+            if not et2_uniao.is_empty and ha_et2_tot > 0.02:
+                itens_kml.append({"nome": f"{nome_exib} - Divisão 2 Culturas (Etapa 2)", "tipo": "etapa2", "geom_m": et2_uniao, "desc": f"Expansão Apta: {_fmt_pt(ha_et2_tot)} ha"})
+            if not geom_inapta.is_empty and area_inapta_decl_ha >= 0.05:
+                itens_kml.append({"nome": f"{nome_exib} - Inviável (>45% / Retalho)", "tipo": "inapta", "geom_m": geom_inapta, "desc": f"Excluído: {_fmt_pt(area_inapta_decl_ha)} ha"})
+            if linhas_s or linhas_d:
+                itens_kml.append({"nome": f"Linhas Guia - {nome_exib} (Divisão 2 Culturas)", "tipo": "linhas", "geom_m": MultiLineString(linhas_s + linhas_d), "desc": f"{cult_s} + {cult_d}"})
+
+    else:
+        # 3. Talhões Produtivos (descontando APP sobreposta + filtro real de aptidão por declividade)
+        legenda_et2_mostrada = False
+        legenda_inapta_mostrada = False
+
+        for idx_t, tal in enumerate(talhoes):
+            cor = cores_etapa1[idx_t % len(cores_etapa1)]
+            cfg_t = alocacoes_talhoes.get(tal["nome"], {})
+            nome_exib = str(cfg_t.get("nome_exibicao") or tal["nome"]).strip()
+            cultura_nome = cfg_t.get("cultura", "(Não plantado)")
+            inv_ha = float(cfg_t.get("inv_ha", 0.0))
+            esp_linha = float(cfg_t.get("esp_linha", 3.0))
+            esp_planta = float(cfg_t.get("esp_planta", 2.0))
+            unidade_mudas = cfg_t.get("unidade", "mudas")
+            sombra_cfg = cfg_t.get("sombra")
+            req_relevo = str(cfg_t.get("relevo", ""))
+
+            # Subtrai automaticamente qualquer zona de APP que esteja dentro ou sobreposta ao talhão
+            area_app_sobreposta_ha = 0.0
+            if not uniao_apps.is_empty:
+                poly_talhao_util = tal["poly_m"].difference(uniao_apps)
+                if not poly_talhao_util.is_valid:
+                    poly_talhao_util = poly_talhao_util.buffer(0)
+                area_app_sobreposta_ha = max(0.0, round((tal["poly_m"].area - poly_talhao_util.area) / 10_000.0, 2))
+            else:
+                poly_talhao_util = tal["poly_m"]
+
+            info_rel = analisar_relevo_talhao(poly_talhao_util, dados_relevo, req_relevo)
+            if info_rel is not None:
+                area_suave_mde_tot += info_rel["area_suave_ha"]
+                area_decl_mde_tot += info_rel["area_declivosa_ha"]
+
+            fator_3d_tal = info_rel["fator_3d"] if info_rel else 1.0
+            angulo_linhas_tal = (
+                info_rel["angulo_nivel_ideal"]
+                if (alinhar_linhas_relevo and info_rel is not None)
+                else angulo_linhas
+            )
+
+            hover_rel = ""
+            if info_rel:
+                hover_rel = (
+                    f"<br>Decliv. Média Talhão: {_fmt_pt(info_rel['decl_media'], 1)}% | Suave (0–20%): {_fmt_pt(info_rel['pct_suave'], 0)}%"
+                    f"<br>Face Solar: {info_rel['face']}"
+                )
+
+            # Nos modos Relevo ou Declividade, desenha apenas o contorno branco limpo do talhão
+            if eh_modo_curvas or eh_modo_declive:
+                lons, lats = _extrair_bordas_wgs84(tal["poly_m"], to_wgs84)
                 if lons:
                     fig.add_trace(
                         _TraceMapa(
                             lon=lons,
                             lat=lats,
                             mode="lines",
-                            line=dict(color="#CBD5E1", width=1.8),
-                            name=f"{nome_exib} — Sem plantio ({_fmt_pt(tal['area_ha'])} ha)",
-                            hovertemplate=f"<b>{nome_exib}</b><br>Sem cultura selecionada ({_fmt_pt(tal['area_ha'])} ha){hover_rel}<extra></extra>",
+                            line=dict(color="#FFFFFF", width=2.2),
+                            name=f"{nome_exib} ({_fmt_pt(tal['area_ha'])} ha)",
+                            hovertemplate=f"<b>{nome_exib}</b> ({cultura_nome})<br>Área Total: {_fmt_pt(tal['area_ha'])} ha{hover_rel}<extra></extra>",
                         )
                     )
+
+            if cultura_nome == "(Não plantado)":
+                if eh_modo_croqui:
+                    _add_fill_layer(poly_talhao_util, "#94A3B8", 0.22)
+                    lons, lats = _extrair_bordas_wgs84(poly_talhao_util, to_wgs84)
+                    if lons:
+                        fig.add_trace(
+                            _TraceMapa(
+                                lon=lons,
+                                lat=lats,
+                                mode="lines",
+                                line=dict(color="#CBD5E1", width=1.8),
+                                name=f"{nome_exib} — Sem plantio ({_fmt_pt(tal['area_ha'])} ha)",
+                                hovertemplate=f"<b>{nome_exib}</b><br>Sem cultura selecionada ({_fmt_pt(tal['area_ha'])} ha){hover_rel}<extra></extra>",
+                            )
+                        )
+                linha_t = {
+                    "Zona / Polígono": nome_exib,
+                    "Cultura Alocada": "Não selecionada",
+                    "Área Total (ha)": tal["area_ha"],
+                    "Área Apta (ha)": 0.0,
+                    "Inviável / APP (ha)": 0.0,
+                    "Etapa 1 Ano 0 (ha)": 0.0,
+                    "Etapa 2 Expansão (ha)": 0.0,
+                    "Mudas / Plantas Est.": "0",
+                    "Investimento Etapa 1 (R$)": 0.0,
+                }
+                if dados_relevo is not None:
+                    linha_t["Decliv. Média (%)"] = info_rel["decl_media"] if info_rel else 0.0
+                    linha_t["Face Solar"] = info_rel["face"] if info_rel else "-"
+                    linha_t["Regra de Relevo"] = "-"
+                resumo_linhas.append(linha_t)
+                continue
+
+            # Aplica recorte real de aptidão sobre a área fora de APP (declividade + abertura operacional + área mínima)
+            area_util_pos_app_ha = round(poly_talhao_util.area / 10_000.0, 2) if not poly_talhao_util.is_empty else 0.0
+            if dados_relevo is not None and restringir_por_aptidao:
+                geom_apta_m, geom_inapta_m, info_apt = filtrar_zonas_aptas_talhao(
+                    poly_talhao_util,
+                    dados_relevo,
+                    cultura_nome,
+                    req_relevo,
+                    area_min_fragmento_ha=area_min_fragmento_ha,
+                )
+                area_apta_ha = info_apt["area_apta_ha"]
+                area_inapta_decl_ha = info_apt["area_inapta_ha"]
+                area_inapta_ha = round(area_inapta_decl_ha + area_app_sobreposta_ha, 2)
+                regra_txt = info_apt["regra"]
+
+                if area_apta_ha <= 0:
+                    alertas_talhoes.append(
+                        f"**{nome_exib} ({cultura_nome}):** 100% bloqueado/inviável para **{regra_txt}** "
+                        f"(APP sobreposta, declividade acima do limite ou fragmentos menores que {_fmt_pt(area_min_fragmento_ha)} ha)."
+                    )
+                elif area_inapta_ha >= 0.15:
+                    partes_motivo = []
+                    if area_app_sobreposta_ha >= 0.05:
+                        partes_motivo.append(f"{_fmt_pt(area_app_sobreposta_ha)} ha de APP sobreposta")
+                    if area_inapta_decl_ha >= 0.05:
+                        partes_motivo.append(f"{_fmt_pt(area_inapta_decl_ha)} ha por declive/retalho")
+                    motivo_str = f" ({' + '.join(partes_motivo)})" if partes_motivo else ""
+                    alertas_talhoes.append(
+                        f"**{nome_exib} ({cultura_nome} — {regra_txt}):** apenas **{_fmt_pt(area_apta_ha)} ha** de {_fmt_pt(tal['area_ha'])} ha "
+                        f"são viáveis; **{_fmt_pt(area_inapta_ha)} ha** foram excluídos da conta{motivo_str}."
+                    )
+            else:
+                geom_apta_m = poly_talhao_util
+                geom_inapta_m = Polygon()
+                area_apta_ha = area_util_pos_app_ha
+                area_inapta_ha = area_app_sobreposta_ha
+                regra_txt = obter_limite_declividade(cultura_nome, req_relevo)["rotulo"] + " (sem recorte)"
+                if area_app_sobreposta_ha >= 0.15:
+                    alertas_talhoes.append(
+                        f"**{nome_exib} ({cultura_nome}):** **{_fmt_pt(area_app_sobreposta_ha)} ha** de zona de APP sobreposta foram descontados automaticamente."
+                    )
+
+            # Calcula Etapa 1 vs. Etapa 2 APENAS sobre a Área Apta!
+            if area_apta_ha <= 0:
+                ha_viavel = 0.0
+                ha_expansao = 0.0
+                et1_m, et2_m = Polygon(), Polygon()
+            else:
+                if limitar_etapa1 and inv_ha > 0:
+                    ha_viavel = min(area_apta_ha, math.floor((orcamento_restante / inv_ha) * 100) / 100.0)
+                    ha_viavel = max(0.0, ha_viavel)
+                    orcamento_restante = max(0.0, orcamento_restante - (ha_viavel * inv_ha))
+                else:
+                    ha_viavel = area_apta_ha
+
+                ha_expansao = max(0.0, round(area_apta_ha - ha_viavel, 2))
+                et1_m, et2_m = fatiar_poligono_por_area(geom_apta_m, ha_viavel * 10_000.0, angulo_linhas)
+
+            # Fator 3D calculado especificamente sobre a área que será de fato plantada
+            info_rel_et1 = analisar_relevo_talhao(et1_m, dados_relevo, req_relevo) if (dados_relevo is not None and not et1_m.is_empty) else info_rel
+            fator_3d_et1 = info_rel_et1["fator_3d"] if info_rel_et1 else 1.0
+
+            linhas_m, qtd_mudas, _, _ = gerar_linhas_plantio(
+                et1_m, esp_linha, esp_planta, angulo_linhas_tal, fator_3d=fator_3d_et1, max_linhas_tela=20
+            )
+
+            if eh_modo_croqui:
+                # 3a. Zonas Inaptas / Excluídas (vermelho escuro suave + borda coral fina)
+                if not geom_inapta_m.is_empty and area_inapta_ha >= 0.05:
+                    _add_fill_layer(geom_inapta_m, "#EF5350", 0.24)
+                    lons_in, lats_in = _extrair_bordas_wgs84(geom_inapta_m, to_wgs84)
+                    if lons_in:
+                        fig.add_trace(
+                            _TraceMapa(
+                                lon=lons_in,
+                                lat=lats_in,
+                                mode="lines",
+                                line=dict(color="rgba(239, 83, 80, 0.85)", width=1.6),
+                                name="Inviável p/ Cultura (Declive / Retalho)",
+                                showlegend=(not legenda_inapta_mostrada),
+                                hovertemplate=(
+                                    f"<b>{nome_exib} — Área Inviável para {cultura_nome}</b><br>"
+                                    f"Excluído da conta: {_fmt_pt(area_inapta_ha)} ha ({regra_txt})<extra></extra>"
+                                ),
+                            )
+                        )
+                    hlon, hlat = _pontos_hover_wgs84(geom_inapta_m, to_wgs84)
+                    if hlon:
+                        fig.add_trace(
+                            _TraceMapa(
+                                lon=hlon,
+                                lat=hlat,
+                                mode="markers",
+                                marker=dict(size=14, color="#EF5350", opacity=0.01),
+                                showlegend=False,
+                                hovertemplate=(
+                                    f"<b>{nome_exib} — Área Inviável para {cultura_nome}</b><br>"
+                                    f"Excluído da conta: {_fmt_pt(area_inapta_ha)} ha ({regra_txt})<extra></extra>"
+                                ),
+                            )
+                        )
+                    legenda_inapta_mostrada = True
+
+                # 3b. Etapa 1 (Apta e viável hoje — cor vibrante)
+                if not et1_m.is_empty and ha_viavel > 0.02:
+                    _add_fill_layer(et1_m, cor, 0.38)
+                    lons_1, lats_1 = _extrair_bordas_wgs84(et1_m, to_wgs84)
+                    if lons_1:
+                        fig.add_trace(
+                            _TraceMapa(
+                                lon=lons_1,
+                                lat=lats_1,
+                                mode="lines",
+                                line=dict(color=cor, width=2.8),
+                                name=f"Etapa 1 • {nome_exib}: {cultura_nome} ({_fmt_pt(ha_viavel)} ha)",
+                                hovertemplate=(
+                                    f"<b>{nome_exib} — Etapa 1 (Apta)</b><br>Cultura: {cultura_nome}<br>"
+                                    f"Implantado Ano 0: {_fmt_pt(ha_viavel)} ha (de {_fmt_pt(area_apta_ha)} ha aptos){hover_rel}<extra></extra>"
+                                ),
+                            )
+                        )
+                    hlon, hlat = _pontos_hover_wgs84(et1_m, to_wgs84)
+                    if hlon:
+                        fig.add_trace(
+                            _TraceMapa(
+                                lon=hlon,
+                                lat=hlat,
+                                mode="markers",
+                                marker=dict(size=16, color=cor, opacity=0.01),
+                                showlegend=False,
+                                hovertemplate=(
+                                    f"<b>{nome_exib} — Etapa 1 (Apta)</b><br>Cultura: {cultura_nome}<br>"
+                                    f"Implantado Ano 0: {_fmt_pt(ha_viavel)} ha (de {_fmt_pt(area_apta_ha)} ha aptos){hover_rel}<extra></extra>"
+                                ),
+                            )
+                        )
+
+                # 3c. Etapa 2 (Apta, reservada para expansão — cinza claro)
+                if not et2_m.is_empty and ha_expansao > 0.02:
+                    _add_fill_layer(et2_m, "#E2E8F0", 0.22)
+                    lons_2, lats_2 = _extrair_bordas_wgs84(et2_m, to_wgs84)
+                    if lons_2:
+                        fig.add_trace(
+                            _TraceMapa(
+                                lon=lons_2,
+                                lat=lats_2,
+                                mode="lines",
+                                line=dict(color="#CBD5E1", width=1.8),
+                                name="Etapa 2 • Expansão Apta (Cinza)",
+                                showlegend=(not legenda_et2_mostrada),
+                                hovertemplate=(
+                                    f"<b>{nome_exib} — Etapa 2 (Expansão Apta)</b><br>Cultura: {cultura_nome}<br>"
+                                    f"Área Restante Apta: {_fmt_pt(ha_expansao)} ha<extra></extra>"
+                                ),
+                            )
+                        )
+                    legenda_et2_mostrada = True
+
+                # 3d. Linhas-guia limpas somente sobre Etapa 1 Apta
+                if mostrar_linhas_plantio and linhas_m:
+                    all_lons, all_lats = [], []
+                    for seg in linhas_m:
+                        seg_wgs = transform(to_wgs84, seg)
+                        xs, ys = seg_wgs.xy
+                        all_lons.extend(list(xs) + [None])
+                        all_lats.extend(list(ys) + [None])
+
+                    fig.add_trace(
+                        _TraceMapa(
+                            lon=all_lons,
+                            lat=all_lats,
+                            mode="lines",
+                            line=dict(color="rgba(255, 255, 255, 0.72)", width=1.15),
+                            name=f"Direção Plantio ({nome_exib})",
+                            showlegend=False,
+                            hoverinfo="skip",
+                        )
+                    )
+
+            txt_mudas = f"{qtd_mudas:,}".replace(",", ".") + f" {unidade_mudas}" if qtd_mudas > 0 else "0"
+            if sombra_cfg and qtd_mudas > 0:
+                _, qtd_sombra, _, _ = gerar_linhas_plantio(
+                    et1_m, sombra_cfg["esp_linha"], sombra_cfg["esp_planta"], angulo_linhas_tal, fator_3d=fator_3d_et1
+                )
+                txt_mudas += " + " + f"{qtd_sombra:,}".replace(",", ".") + f" {sombra_cfg['unidade']}"
+
             linha_t = {
                 "Zona / Polígono": nome_exib,
-                "Cultura Alocada": "Não selecionada",
+                "Cultura Alocada": cultura_nome,
                 "Área Total (ha)": tal["area_ha"],
-                "Área Apta (ha)": 0.0,
-                "Inviável / APP (ha)": 0.0,
-                "Etapa 1 Ano 0 (ha)": 0.0,
-                "Etapa 2 Expansão (ha)": 0.0,
-                "Mudas / Plantas Est.": "0",
-                "Investimento Etapa 1 (R$)": 0.0,
+                "Área Apta (ha)": area_apta_ha,
+                "Inviável / APP (ha)": area_inapta_ha,
+                "Etapa 1 Ano 0 (ha)": round(ha_viavel, 2),
+                "Etapa 2 Expansão (ha)": round(ha_expansao, 2),
+                "Mudas / Plantas Est.": txt_mudas,
+                "Investimento Etapa 1 (R$)": round(ha_viavel * inv_ha, 2),
             }
             if dados_relevo is not None:
                 linha_t["Decliv. Média (%)"] = info_rel["decl_media"] if info_rel else 0.0
                 linha_t["Face Solar"] = info_rel["face"] if info_rel else "-"
-                linha_t["Regra de Relevo"] = "-"
+                linha_t["Regra de Relevo"] = regra_txt
             resumo_linhas.append(linha_t)
-            continue
 
-        # Aplica recorte real de aptidão sobre a área fora de APP (declividade + abertura operacional + área mínima)
-        area_util_pos_app_ha = round(poly_talhao_util.area / 10_000.0, 2) if not poly_talhao_util.is_empty else 0.0
-        if dados_relevo is not None and restringir_por_aptidao:
-            geom_apta_m, geom_inapta_m, info_apt = filtrar_zonas_aptas_talhao(
-                poly_talhao_util,
-                dados_relevo,
-                cultura_nome,
-                req_relevo,
-                area_min_fragmento_ha=area_min_fragmento_ha,
-            )
-            area_apta_ha = info_apt["area_apta_ha"]
-            area_inapta_decl_ha = info_apt["area_inapta_ha"]
-            area_inapta_ha = round(area_inapta_decl_ha + area_app_sobreposta_ha, 2)
-            regra_txt = info_apt["regra"]
-
-            if area_apta_ha <= 0:
-                alertas_talhoes.append(
-                    f"**{nome_exib} ({cultura_nome}):** 100% bloqueado/inviável para **{regra_txt}** "
-                    f"(APP sobreposta, declividade acima do limite ou fragmentos menores que {_fmt_pt(area_min_fragmento_ha)} ha)."
-                )
-            elif area_inapta_ha >= 0.15:
-                partes_motivo = []
-                if area_app_sobreposta_ha >= 0.05:
-                    partes_motivo.append(f"{_fmt_pt(area_app_sobreposta_ha)} ha de APP sobreposta")
-                if area_inapta_decl_ha >= 0.05:
-                    partes_motivo.append(f"{_fmt_pt(area_inapta_decl_ha)} ha por declive/retalho")
-                motivo_str = f" ({' + '.join(partes_motivo)})" if partes_motivo else ""
-                alertas_talhoes.append(
-                    f"**{nome_exib} ({cultura_nome} — {regra_txt}):** apenas **{_fmt_pt(area_apta_ha)} ha** de {_fmt_pt(tal['area_ha'])} ha "
-                    f"são viáveis; **{_fmt_pt(area_inapta_ha)} ha** foram excluídos da conta{motivo_str}."
-                )
-        else:
-            geom_apta_m = poly_talhao_util
-            geom_inapta_m = Polygon()
-            area_apta_ha = area_util_pos_app_ha
-            area_inapta_ha = area_app_sobreposta_ha
-            regra_txt = obter_limite_declividade(cultura_nome, req_relevo)["rotulo"] + " (sem recorte)"
-            if area_app_sobreposta_ha >= 0.15:
-                alertas_talhoes.append(
-                    f"**{nome_exib} ({cultura_nome}):** **{_fmt_pt(area_app_sobreposta_ha)} ha** de zona de APP sobreposta foram descontados automaticamente."
-                )
-
-        # Calcula Etapa 1 vs. Etapa 2 APENAS sobre a Área Apta!
-        if area_apta_ha <= 0:
-            ha_viavel = 0.0
-            ha_expansao = 0.0
-            et1_m, et2_m = Polygon(), Polygon()
-        else:
-            if limitar_etapa1 and inv_ha > 0:
-                ha_viavel = min(area_apta_ha, math.floor((orcamento_restante / inv_ha) * 100) / 100.0)
-                ha_viavel = max(0.0, ha_viavel)
-                orcamento_restante = max(0.0, orcamento_restante - (ha_viavel * inv_ha))
-            else:
-                ha_viavel = area_apta_ha
-
-            ha_expansao = max(0.0, round(area_apta_ha - ha_viavel, 2))
-            et1_m, et2_m = fatiar_poligono_por_area(geom_apta_m, ha_viavel * 10_000.0, angulo_linhas)
-
-        # Fator 3D calculado especificamente sobre a área que será de fato plantada
-        info_rel_et1 = analisar_relevo_talhao(et1_m, dados_relevo, req_relevo) if (dados_relevo is not None and not et1_m.is_empty) else info_rel
-        fator_3d_et1 = info_rel_et1["fator_3d"] if info_rel_et1 else 1.0
-
-        linhas_m, qtd_mudas, _, _ = gerar_linhas_plantio(
-            et1_m, esp_linha, esp_planta, angulo_linhas_tal, fator_3d=fator_3d_et1, max_linhas_tela=20
-        )
-
-        if eh_modo_croqui:
-            # 3a. Zonas Inaptas / Excluídas (vermelho escuro suave + borda coral fina)
-            if not geom_inapta_m.is_empty and area_inapta_ha >= 0.05:
-                _add_fill_layer(geom_inapta_m, "#EF5350", 0.24)
-                lons_in, lats_in = _extrair_bordas_wgs84(geom_inapta_m, to_wgs84)
-                if lons_in:
-                    fig.add_trace(
-                        _TraceMapa(
-                            lon=lons_in,
-                            lat=lats_in,
-                            mode="lines",
-                            line=dict(color="rgba(239, 83, 80, 0.85)", width=1.6),
-                            name="Inviável p/ Cultura (Declive / Retalho)",
-                            showlegend=(not legenda_inapta_mostrada),
-                            hovertemplate=(
-                                f"<b>{nome_exib} — Área Inviável para {cultura_nome}</b><br>"
-                                f"Excluído da conta: {_fmt_pt(area_inapta_ha)} ha ({regra_txt})<extra></extra>"
-                            ),
-                        )
-                    )
-                hlon, hlat = _pontos_hover_wgs84(geom_inapta_m, to_wgs84)
-                if hlon:
-                    fig.add_trace(
-                        _TraceMapa(
-                            lon=hlon,
-                            lat=hlat,
-                            mode="markers",
-                            marker=dict(size=14, color="#EF5350", opacity=0.01),
-                            showlegend=False,
-                            hovertemplate=(
-                                f"<b>{nome_exib} — Área Inviável para {cultura_nome}</b><br>"
-                                f"Excluído da conta: {_fmt_pt(area_inapta_ha)} ha ({regra_txt})<extra></extra>"
-                            ),
-                        )
-                    )
-                legenda_inapta_mostrada = True
-
-            # 3b. Etapa 1 (Apta e viável hoje — cor vibrante)
-            if not et1_m.is_empty and ha_viavel > 0.02:
-                _add_fill_layer(et1_m, cor, 0.38)
-                lons_1, lats_1 = _extrair_bordas_wgs84(et1_m, to_wgs84)
-                if lons_1:
-                    fig.add_trace(
-                        _TraceMapa(
-                            lon=lons_1,
-                            lat=lats_1,
-                            mode="lines",
-                            line=dict(color=cor, width=2.8),
-                            name=f"Etapa 1 • {nome_exib}: {cultura_nome} ({_fmt_pt(ha_viavel)} ha)",
-                            hovertemplate=(
-                                f"<b>{nome_exib} — Etapa 1 (Apta)</b><br>Cultura: {cultura_nome}<br>"
-                                f"Implantado Ano 0: {_fmt_pt(ha_viavel)} ha (de {_fmt_pt(area_apta_ha)} ha aptos){hover_rel}<extra></extra>"
-                            ),
-                        )
-                    )
-                hlon, hlat = _pontos_hover_wgs84(et1_m, to_wgs84)
-                if hlon:
-                    fig.add_trace(
-                        _TraceMapa(
-                            lon=hlon,
-                            lat=hlat,
-                            mode="markers",
-                            marker=dict(size=16, color=cor, opacity=0.01),
-                            showlegend=False,
-                            hovertemplate=(
-                                f"<b>{nome_exib} — Etapa 1 (Apta)</b><br>Cultura: {cultura_nome}<br>"
-                                f"Implantado Ano 0: {_fmt_pt(ha_viavel)} ha (de {_fmt_pt(area_apta_ha)} ha aptos){hover_rel}<extra></extra>"
-                            ),
-                        )
-                    )
-
-            # 3c. Etapa 2 (Apta, reservada para expansão — cinza claro)
+            if not et1_m.is_empty:
+                itens_kml.append({
+                    "nome": f"{nome_exib} - Etapa 1 Apta ({cultura_nome})",
+                    "tipo": "etapa1",
+                    "geom_m": et1_m,
+                    "desc": f"Cultura: {cultura_nome} ({regra_txt}) | Área Apta Etapa 1: {_fmt_pt(ha_viavel)} ha | {txt_mudas}",
+                })
             if not et2_m.is_empty and ha_expansao > 0.02:
-                _add_fill_layer(et2_m, "#E2E8F0", 0.22)
-                lons_2, lats_2 = _extrair_bordas_wgs84(et2_m, to_wgs84)
-                if lons_2:
-                    fig.add_trace(
-                        _TraceMapa(
-                            lon=lons_2,
-                            lat=lats_2,
-                            mode="lines",
-                            line=dict(color="#CBD5E1", width=1.8),
-                            name="Etapa 2 • Expansão Apta (Cinza)",
-                            showlegend=(not legenda_et2_mostrada),
-                            hovertemplate=(
-                                f"<b>{nome_exib} — Etapa 2 (Expansão Apta)</b><br>Cultura: {cultura_nome}<br>"
-                                f"Área Restante Apta: {_fmt_pt(ha_expansao)} ha<extra></extra>"
-                            ),
-                        )
-                    )
-                legenda_et2_mostrada = True
+                itens_kml.append({
+                    "nome": f"{nome_exib} - Etapa 2 Expansão Apta ({cultura_nome})",
+                    "tipo": "etapa2",
+                    "geom_m": et2_m,
+                    "desc": f"Expansão Apta: {cultura_nome} | Área: {_fmt_pt(ha_expansao)} ha",
+                })
+            if not geom_inapta_m.is_empty and area_inapta_ha >= 0.05:
+                itens_kml.append({
+                    "nome": f"{nome_exib} - Inviável ({cultura_nome})",
+                    "tipo": "inapta",
+                    "geom_m": geom_inapta_m,
+                    "desc": f"Área excluída ({regra_txt}): {_fmt_pt(area_inapta_ha)} ha",
+                })
+            if linhas_m:
+                itens_kml.append({
+                    "nome": f"Linhas Guia - {nome_exib} ({cultura_nome})",
+                    "tipo": "linhas",
+                    "geom_m": MultiLineString(linhas_m),
+                    "desc": f"Espaçamento real {_fmt_pt(esp_linha, 1)}m x {_fmt_pt(esp_planta, 1)}m | {txt_mudas}",
+                })
 
-            # 3d. Linhas-guia limpas somente sobre Etapa 1 Apta
-            if mostrar_linhas_plantio and linhas_m:
-                all_lons, all_lats = [], []
-                for seg in linhas_m:
-                    seg_wgs = transform(to_wgs84, seg)
-                    xs, ys = seg_wgs.xy
-                    all_lons.extend(list(xs) + [None])
-                    all_lats.extend(list(ys) + [None])
-
-                fig.add_trace(
-                    _TraceMapa(
-                        lon=all_lons,
-                        lat=all_lats,
-                        mode="lines",
-                        line=dict(color="rgba(255, 255, 255, 0.72)", width=1.15),
-                        name=f"Direção Plantio ({nome_exib})",
-                        showlegend=False,
-                        hoverinfo="skip",
-                    )
-                )
-
-        txt_mudas = f"{qtd_mudas:,}".replace(",", ".") + f" {unidade_mudas}" if qtd_mudas > 0 else "0"
-        if sombra_cfg and qtd_mudas > 0:
-            _, qtd_sombra, _, _ = gerar_linhas_plantio(
-                et1_m, sombra_cfg["esp_linha"], sombra_cfg["esp_planta"], angulo_linhas_tal, fator_3d=fator_3d_et1
-            )
-            txt_mudas += " + " + f"{qtd_sombra:,}".replace(",", ".") + f" {sombra_cfg['unidade']}"
-
-        linha_t = {
-            "Zona / Polígono": nome_exib,
-            "Cultura Alocada": cultura_nome,
-            "Área Total (ha)": tal["area_ha"],
-            "Área Apta (ha)": area_apta_ha,
-            "Inviável / APP (ha)": area_inapta_ha,
-            "Etapa 1 Ano 0 (ha)": round(ha_viavel, 2),
-            "Etapa 2 Expansão (ha)": round(ha_expansao, 2),
-            "Mudas / Plantas Est.": txt_mudas,
-            "Investimento Etapa 1 (R$)": round(ha_viavel * inv_ha, 2),
-        }
-        if dados_relevo is not None:
-            linha_t["Decliv. Média (%)"] = info_rel["decl_media"] if info_rel else 0.0
-            linha_t["Face Solar"] = info_rel["face"] if info_rel else "-"
-            linha_t["Regra de Relevo"] = regra_txt
-        resumo_linhas.append(linha_t)
-
-        if not et1_m.is_empty:
-            itens_kml.append({
-                "nome": f"{nome_exib} - Etapa 1 Apta ({cultura_nome})",
-                "tipo": "etapa1",
-                "geom_m": et1_m,
-                "desc": f"Cultura: {cultura_nome} ({regra_txt}) | Área Apta Etapa 1: {_fmt_pt(ha_viavel)} ha | {txt_mudas}",
-            })
-        if not et2_m.is_empty and ha_expansao > 0.02:
-            itens_kml.append({
-                "nome": f"{nome_exib} - Etapa 2 Expansão Apta ({cultura_nome})",
-                "tipo": "etapa2",
-                "geom_m": et2_m,
-                "desc": f"Expansão Apta: {cultura_nome} | Área: {_fmt_pt(ha_expansao)} ha",
-            })
-        if not geom_inapta_m.is_empty and area_inapta_ha >= 0.05:
-            itens_kml.append({
-                "nome": f"{nome_exib} - Inviável ({cultura_nome})",
-                "tipo": "inapta",
-                "geom_m": geom_inapta_m,
-                "desc": f"Área excluída ({regra_txt}): {_fmt_pt(area_inapta_ha)} ha",
-            })
-        if linhas_m:
-            itens_kml.append({
-                "nome": f"Linhas Guia - {nome_exib} ({cultura_nome})",
-                "tipo": "linhas",
-                "geom_m": MultiLineString(linhas_m),
-                "desc": f"Espaçamento real {_fmt_pt(esp_linha, 1)}m x {_fmt_pt(esp_planta, 1)}m | {txt_mudas}",
-            })
 
     # 4. Modo 2: Curvas de Nível Suavizadas
     if dados_relevo is not None:
@@ -1624,6 +2210,7 @@ def _gerar_kmz_saida(itens_kml: list[dict], to_wgs84) -> bytes:
         "infra": ("ff0098ff", "660098ff", "2"),
         "app": ("ff6abb66", "70327d2e", "2.2"),
         "etapa1": ("ff53c800", "6653c800", "2.5"),
+        "etapa1_b": ("ffffb000", "66ffb000", "2.5"),
         "etapa2": ("ffe1d5cb", "33e1d5cb", "1.8"),
         "inapta": ("cc5053ef", "405053ef", "1.6"),
         "linhas": ("ccffffff", "00ffffff", "1"),
