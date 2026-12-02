@@ -950,27 +950,99 @@ with tab5:
                         help="Atualiza Área Suave e Área Declivosa na barra lateral com os valores estimados automaticamente.",
                     )
 
+            # Monta os dados dos campeões da simulação (Cenário 2 = Divisão 2 Culturas | Cenário 3 = Consórcio Campeão)
+            df_mot_camp = res["motor"]
+            df_cons_cat = res["consorcios"][~res["consorcios"]["eh_mix_produtor"]].reset_index(drop=True)
+            c3_camp = df_cons_cat.iloc[0] if not df_cons_cat.empty else res["consorcios"].iloc[0]
+            c2_s_camp = df_mot_camp.sort_values("score_suave", ascending=False).iloc[0]
+            c2_d_df = df_mot_camp[df_mot_camp["cultura"] != c2_s_camp["cultura"]].sort_values("score_decl", ascending=False)
+            c2_d_camp = c2_d_df.iloc[0] if not c2_d_df.empty else c2_s_camp
+
+            score_div2_camp = float(res["cenarios"].iloc[1]["Score ESG"]) if len(res["cenarios"]) > 1 else 0.0
+            campeoes_mapa = {
+                "cenario_vencedor_idx": int(melhor_idx),
+                "cenario_vencedor_nome": str(vencedor["Cenário"]),
+                "consorcio": {
+                    "nome": str(c3_camp["consorcio"]),
+                    "cultura_a": str(c3_camp["cultura_a"]),
+                    "pct_a": float(c3_camp["pct_a"]),
+                    "cultura_b": str(c3_camp["cultura_b"]),
+                    "pct_b": float(c3_camp["pct_b"]),
+                    "inv_ha": float(c3_camp["inv_ha"]),
+                    "relevo_a": mapa_relevo_req.get(str(c3_camp["cultura_a"]), ""),
+                    "relevo_b": mapa_relevo_req.get(str(c3_camp["cultura_b"]), ""),
+                    "relevo_combinado": mapa_relevo_req.get(str(c3_camp["consorcio"]), ""),
+                    "score_esg": float(c3_camp["score_esg"]),
+                    "eh_campeao_geral": (int(melhor_idx) == 2),
+                },
+                "divisao_2": {
+                    "nome": f"{c2_s_camp['cultura']} + {c2_d_camp['cultura']}",
+                    "cultura_suave": str(c2_s_camp["cultura"]),
+                    "inv_ha_suave": float(c2_s_camp["inv_ha"]),
+                    "relevo_suave": str(c2_s_camp["relevo"]),
+                    "cultura_decl": str(c2_d_camp["cultura"]),
+                    "inv_ha_decl": float(c2_d_camp["inv_ha"]),
+                    "relevo_decl": str(c2_d_camp["relevo"]),
+                    "score_esg": score_div2_camp,
+                    "pct_suave_barra": float(pct_suave / 100.0) if area_total > 0 else 0.5,
+                    "eh_campeao_geral": (int(melhor_idx) == 1),
+                },
+            }
+
             # 3. Menu de marcação do mapa (posicionado abaixo dos valores e abaixo da faixa azul)
-            opcoes_vis = ["Croqui de Plantio (Etapa 1 vs. Etapa 2)"]
+            opcoes_vis = [
+                "Croqui Manual (por Talhão)",
+                "Consórcio Campeão",
+                "Divisão 2 Culturas",
+            ]
             if dados_relevo is not None:
                 opcoes_vis.extend([
-                    "Relevo & Curvas de Nível (Suavizadas)",
-                    "Declividade (Suave 0–20% vs. Declivoso)",
+                    "Relevo & Curvas de Nível",
+                    "Declividade (0–20% / >20%)",
                 ])
 
             modo_mapa = st.radio(
-                "Modo de visualização do mapa:",
+                "Modo de visualização do mapa (alterne sem precisar mexer nos seletores dos talhões):",
                 options=opcoes_vis,
                 horizontal=True,
                 key="kmz_modo_mapa",
             )
+
+            # Caixa resumo automática indicando o que ganhou nos modos dos campeões
+            if modo_mapa == "Consórcio Campeão":
+                c_info = campeoes_mapa["consorcio"]
+                selo_geral = " • Campeão Geral da Simulação" if c_info["eh_campeao_geral"] else ""
+                with st.container(border=True):
+                    st.markdown(
+                        f"**Consórcio Campeão (Cenário 3):** **{c_info['nome']}** "
+                        f"(Score ESG: **{fmt_num(c_info['score_esg'], 2)} pts**{selo_geral})"
+                    )
+                    st.caption(
+                        f"Aplicado automaticamente nos talhões fora de APP: "
+                        f"{int(round(c_info['pct_a'] * 100))}% {c_info['cultura_a']} (Verde) + "
+                        f"{int(round(c_info['pct_b'] * 100))}% {c_info['cultura_b']} (Azul)."
+                    )
+            elif modo_mapa == "Divisão 2 Culturas":
+                d_info = campeoes_mapa["divisao_2"]
+                selo_geral = " • Campeão Geral da Simulação" if d_info["eh_campeao_geral"] else ""
+                with st.container(border=True):
+                    st.markdown(
+                        f"**Divisão em 2 Culturas (Cenário 2):** **{d_info['nome']}** "
+                        f"(Score ESG: **{fmt_num(d_info['score_esg'], 2)} pts**{selo_geral})"
+                    )
+                    st.caption(
+                        f"Aplicada automaticamente pelo relevo nos talhões fora de APP: "
+                        f"{d_info['cultura_suave']} nas zonas Suaves 0–20% (Verde) + "
+                        f"{d_info['cultura_decl']} nas zonas Declivosas 20–45% (Azul)."
+                    )
 
             mostrar_linhas_plantio = True
             alinhar_linhas_relevo = (dados_relevo is not None)
             equidistancia_mestra = 10.0
             area_min_frag = 0.25
 
-            if modo_mapa.startswith("Croqui"):
+            eh_vis_plantio = modo_mapa.startswith(("Croqui", "Consórcio", "Divisão"))
+            if eh_vis_plantio:
                 mc1, mc2, mc3, mc4 = st.columns([1.0, 1.15, 1.0, 1.25])
                 with mc1:
                     mostrar_linhas_plantio = st.checkbox(
@@ -1035,6 +1107,7 @@ with tab5:
                 equidistancia_mestra=float(equidistancia_mestra),
                 restringir_por_aptidao=restringir_aptidao_kmz,
                 area_min_fragmento_ha=float(area_min_frag),
+                campeoes=campeoes_mapa,
             )
 
             if croqui["alertas_talhoes"]:
@@ -1061,10 +1134,19 @@ with tab5:
                 st.dataframe(df_res_kmz_exibir, use_container_width=True, hide_index=True)
 
             if croqui["kmz_bytes"]:
+                nome_arq_kmz = (
+                    "Croqui_Consorcio_Campeao_Fazenda_Venancio.kmz"
+                    if modo_mapa == "Consórcio Campeão"
+                    else (
+                        "Croqui_Divisao_2_Culturas_Fazenda_Venancio.kmz"
+                        if modo_mapa == "Divisão 2 Culturas"
+                        else "Croqui_Plantio_Fazenda_Venancio.kmz"
+                    )
+                )
                 st.download_button(
-                    label="Baixar Croqui com Zonas Aptas e Linhas (.kmz para Google Earth / Celular)",
+                    label=f"Baixar {modo_mapa} (.kmz para Google Earth / Celular)",
                     data=croqui["kmz_bytes"],
-                    file_name="Croqui_Plantio_Fazenda_Venancio.kmz",
+                    file_name=nome_arq_kmz,
                     mime="application/vnd.google-earth.kmz",
                     use_container_width=True,
                 )
