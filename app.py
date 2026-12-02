@@ -972,14 +972,17 @@ with tab5:
                         f"**{fmt_num(croqui['area_declivosa_mde_ha'], 2)} ha** declivosos (>20%)."
                     )
                 with s_c2:
-                    if st.button(
+                    def _aplicar_areas_relevo(suave_val: float, decl_val: float):
+                        st.session_state["in_suave"] = fmt_num(suave_val, 2)
+                        st.session_state["in_decl"] = fmt_num(decl_val, 2)
+
+                    st.button(
                         "Aplicar áreas do Relevo no Simulador",
                         use_container_width=True,
+                        on_click=_aplicar_areas_relevo,
+                        args=(croqui["area_suave_mde_ha"], croqui["area_declivosa_mde_ha"]),
                         help="Atualiza Área Suave e Área Declivosa na barra lateral com os valores estimados automaticamente.",
-                    ):
-                        st.session_state["in_suave"] = fmt_num(croqui["area_suave_mde_ha"], 2)
-                        st.session_state["in_decl"] = fmt_num(croqui["area_declivosa_mde_ha"], 2)
-                        st.rerun()
+                    )
 
             st.plotly_chart(croqui["fig"], use_container_width=True)
 
