@@ -1,13 +1,31 @@
 import html
 import io
+import json
 import math
+import urllib.parse
+import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from shapely import affinity
+from shapely import affinity, contains_xy
 from shapely.geometry import LineString, MultiLineString, MultiPolygon, Polygon, box
-from shapely.ops import transform, unary_union
+from shapely.ops import linemerge, transform, unary_union
+
+try:
+    import contourpy
+    _TEM_CONTOURPY = True
+except ImportError:
+    _TEM_CONTOURPY = False
+
+# Compatibilidade automática entre Plotly 6.x (Streamlit Cloud / Python 3.14) e Plotly 5.x
+_USAR_SCATTERMAP = hasattr(go, "Scattermap")
+_TraceMapa = go.Scattermap if _USAR_SCATTERMAP else go.Scattermapbox
+
+
+def _fmt_pt(valor: float, casas: int = 2) -> str:
+    return f"{valor:,.{casas}f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
 # region Parâmetros Agronômicos de Espaçamento por Cultura
@@ -169,6 +187,357 @@ def ler_arquivos_kmz(arquivos_enviados, incluir_ocultos: bool = False) -> list[d
 # endregion
 
 
+# region Relevo Automático via Satélite (Open-Meteo Copernicus DEM + Fallback SRTM 30m)
+def _http_get_json(url: str, timeout: float = 12.0) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "SimuladorFazendaVenancio/1.0 (Streamlit Agronomia)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _consultar_open_meteo(lats_flat: np.ndarray, lons_flat: np.ndarray) -> np.ndarray:
+    """Consulta elevação em lotes de até 95 pontos na API aberta Open-Meteo (Copernicus DEM)."""
+    elevacoes = []
+    lote = 95
+    for i in range(0, len(lats_flat), lote):
+        lat_str = ",".join(f"{v:.6f}" for v in lats_flat[i : i + lote])
+        lon_str = ",".join(f"{v:.6f}" for v in lons_flat[i : i + lote])
+        url = f"https://api.open-meteo.com/v1/elevation?latitude={lat_str}&longitude={lon_str}"
+        payload = _http_get_json(url, timeout=12.0)
+        vals = payload.get("elevation")
+        if not vals or len(vals) != len(lats_flat[i : i + lote]):
+            raise ValueError("Resposta incompleta da API Open-Meteo.")
+        elevacoes.extend(vals)
+    arr = np.array([np.nan if v is None else float(v) for v in elevacoes], dtype=np.float64)
+    if not np.any(np.isfinite(arr)):
+        raise ValueError("Nenhum valor válido de altitude retornado pela Open-Meteo.")
+    return arr
+
+
+def _consultar_opentopodata_srtm(lats_flat: np.ndarray, lons_flat: np.ndarray) -> np.ndarray:
+    """Fallback em chamada única (até 100 pontos) na API OpenTopoData SRTM 30m."""
+    locs = "|".join(f"{la:.6f},{lo:.6f}" for la, lo in zip(lats_flat, lons_flat))
+    url = "https://api.opentopodata.org/v1/srtm30m?locations=" + urllib.parse.quote(locs, safe="|,.-")
+    payload = _http_get_json(url, timeout=14.0)
+    results = payload.get("results") or []
+    if len(results) != len(lats_flat):
+        raise ValueError("Resposta incompleta da API OpenTopoData.")
+    arr = np.array(
+        [np.nan if r.get("elevation") is None else float(r["elevation"]) for r in results],
+        dtype=np.float64,
+    )
+    if not np.any(np.isfinite(arr)):
+        raise ValueError("Nenhum valor válido de altitude retornado pela OpenTopoData.")
+    return arr
+
+
+def _interpolar_grade_bilinear(z_bruto: np.ndarray, n_saida_y: int, n_saida_x: int) -> np.ndarray:
+    """Suaviza e densifica a grade de elevação via interpolação bilinear em NumPy puro."""
+    ny, nx = z_bruto.shape
+    z_clean = z_bruto.copy()
+    if np.isnan(z_clean).any():
+        z_clean[np.isnan(z_clean)] = float(np.nanmedian(z_clean))
+
+    ys = np.linspace(0.0, ny - 1.0, n_saida_y)
+    xs = np.linspace(0.0, nx - 1.0, n_saida_x)
+    y0 = np.floor(ys).astype(int)
+    x0 = np.floor(xs).astype(int)
+    y1 = np.minimum(y0 + 1, ny - 1)
+    x1 = np.minimum(x0 + 1, nx - 1)
+
+    wy = (ys - y0)[:, None]
+    wx = (xs - x0)[None, :]
+
+    top = z_clean[y0[:, None], x0[None, :]] * (1.0 - wx) + z_clean[y0[:, None], x1[None, :]] * wx
+    bot = z_clean[y1[:, None], x0[None, :]] * (1.0 - wx) + z_clean[y1[:, None], x1[None, :]] * wx
+    return top * (1.0 - wy) + bot * wy
+
+
+def buscar_relevo_automatico(
+    bbox_wgs84: tuple[float, float, float, float],
+    lon0: float,
+    lat0: float,
+    grade_n: int = 14,
+) -> dict:
+    """
+    Obtém automaticamente a grade de altitude (MDE) sobre a fazenda usando apenas as coordenadas do KMZ.
+    Tenta Open-Meteo (Copernicus DEM) primeiro e usa OpenTopoData (SRTM 30m) como fallback.
+    """
+    min_lon, min_lat, max_lon, max_lat = bbox_wgs84
+    pad_lon = max(0.0010, (max_lon - min_lon) * 0.12)
+    pad_lat = max(0.0010, (max_lat - min_lat) * 0.12)
+
+    lon_min_p, lon_max_p = min_lon - pad_lon, max_lon + pad_lon
+    lat_min_p, lat_max_p = min_lat - pad_lat, max_lat + pad_lat
+
+    fonte = "Open-Meteo (Copernicus DEM)"
+    try:
+        lons_1d = np.linspace(lon_min_p, lon_max_p, grade_n)
+        # Linha 0 = Norte (lat máxima), descendo para o Sul (padrão raster)
+        lats_1d = np.linspace(lat_max_p, lat_min_p, grade_n)
+        lon_g, lat_g = np.meshgrid(lons_1d, lats_1d)
+        elev_flat = _consultar_open_meteo(lat_g.ravel(), lon_g.ravel())
+        z_bruto = elev_flat.reshape(grade_n, grade_n)
+        n_amostras = grade_n * grade_n
+    except Exception:
+        # Fallback em 1 única chamada (10x10 = 100 pontos) na OpenTopoData SRTM 30m
+        n_fb = 10
+        lons_1d = np.linspace(lon_min_p, lon_max_p, n_fb)
+        lats_1d = np.linspace(lat_max_p, lat_min_p, n_fb)
+        lon_g, lat_g = np.meshgrid(lons_1d, lats_1d)
+        elev_flat = _consultar_opentopodata_srtm(lat_g.ravel(), lon_g.ravel())
+        z_bruto = elev_flat.reshape(n_fb, n_fb)
+        fonte = "OpenTopoData (SRTM 30m)"
+        n_amostras = n_fb * n_fb
+
+    # Densifica para grade 72x72 para curvas de nível suaves e amostragem limpa em talhões menores
+    n_fino = 72
+    dem = _interpolar_grade_bilinear(z_bruto, n_fino, n_fino)
+    lons_f = np.linspace(lon_min_p, lon_max_p, n_fino)
+    lats_f = np.linspace(lat_max_p, lat_min_p, n_fino)
+    lons, lats = np.meshgrid(lons_f, lats_f)
+
+    m_por_grau_lon = 111_320.0 * math.cos(math.radians(lat0))
+    m_por_grau_lat = 110_574.0
+    x_m = (lons - lon0) * m_por_grau_lon
+    y_m = (lats - lat0) * m_por_grau_lat
+
+    dx_m = abs(float(x_m[0, 1] - x_m[0, 0]))
+    dy_m = abs(float(y_m[0, 0] - y_m[1, 0]))
+    espacamento_amostra_m = round(
+        0.5 * ((lon_max_p - lon_min_p) * m_por_grau_lon + (lat_max_p - lat_min_p) * m_por_grau_lat)
+        / max(1, z_bruto.shape[0] - 1),
+        1,
+    )
+
+    dz_drow, dz_dcol = np.gradient(dem, dy_m, dx_m)
+    dz_dx = dz_dcol
+    dz_dy = -dz_drow  # y cresce para o Norte; índice de linha cresce para o Sul
+    grad_mag = np.hypot(dz_dx, dz_dy)
+    decliv_pct = grad_mag * 100.0
+    fator_3d = np.sqrt(1.0 + grad_mag**2)
+
+    return {
+        "fonte": fonte,
+        "n_amostras": n_amostras,
+        "espacamento_amostra_m": espacamento_amostra_m,
+        "resolucao_m": round(0.5 * (dx_m + dy_m), 1),
+        "elev_min_geral": round(float(np.nanmin(dem)), 1),
+        "elev_max_geral": round(float(np.nanmax(dem)), 1),
+        "x_m": x_m,
+        "y_m": y_m,
+        "lons": lons,
+        "lats": lats,
+        "dem": dem,
+        "decliv_pct": decliv_pct,
+        "fator_3d": fator_3d,
+        "dz_dx": dz_dx,
+        "dz_dy": dz_dy,
+        "dx_m": dx_m,
+        "dy_m": dy_m,
+    }
+
+
+def analisar_relevo_talhao(talhao_m, dados_relevo: dict | None, req_relevo_cultura: str = "") -> dict | None:
+    """Cruza os pontos do relevo de satélite dentro de `talhao_m` e calcula declividade, face solar, área 3D e alertas."""
+    if dados_relevo is None or talhao_m.is_empty:
+        return None
+
+    x_m = dados_relevo["x_m"]
+    y_m = dados_relevo["y_m"]
+    minx, miny, maxx, maxy = talhao_m.bounds
+
+    mask_bb = (x_m >= minx) & (x_m <= maxx) & (y_m >= miny) & (y_m <= maxy)
+    if not np.any(mask_bb):
+        return None
+
+    dentro = np.zeros(x_m.shape, dtype=bool)
+    dentro[mask_bb] = contains_xy(talhao_m, x_m[mask_bb], y_m[mask_bb])
+
+    decl = dados_relevo["decliv_pct"][dentro]
+    valido = np.isfinite(decl)
+    if not np.any(valido):
+        # Para polígonos muito pequenos (ex.: terreiro), pega o ponto mais próximo do centroide
+        cx, cy = talhao_m.centroid.x, talhao_m.centroid.y
+        dist2 = (x_m - cx) ** 2 + (y_m - cy) ** 2
+        r_min, c_min = np.unravel_index(int(np.argmin(dist2)), dist2.shape)
+        dentro[r_min, c_min] = True
+        decl = dados_relevo["decliv_pct"][dentro]
+        valido = np.isfinite(decl)
+        if not np.any(valido):
+            return None
+
+    decl_v = decl[valido]
+    f3d_v = dados_relevo["fator_3d"][dentro][valido]
+
+    area_2d_ha = talhao_m.area / 10_000.0
+    fator_3d_medio = float(np.mean(f3d_v))
+    area_3d_ha = area_2d_ha * fator_3d_medio
+
+    pct_suave = float(np.mean(decl_v <= 20.0) * 100.0)
+    pct_decl = float(np.mean((decl_v > 20.0) & (decl_v <= 45.0)) * 100.0)
+    pct_forte = float(np.mean((decl_v > 45.0) & (decl_v <= 100.0)) * 100.0)
+    pct_app = float(np.mean(decl_v > 100.0) * 100.0)
+
+    decl_media = float(np.mean(decl_v))
+    decl_max = float(np.max(decl_v))
+
+    dem_v = dados_relevo["dem"][dentro][valido]
+    elev_min = round(float(np.nanmin(dem_v)), 1) if np.any(np.isfinite(dem_v)) else None
+    elev_max = round(float(np.nanmax(dem_v)), 1) if np.any(np.isfinite(dem_v)) else None
+
+    sx_mean = float(np.nanmean(-dados_relevo["dz_dx"][dentro][valido]))
+    sy_mean = float(np.nanmean(-dados_relevo["dz_dy"][dentro][valido]))
+    if math.hypot(sx_mean, sy_mean) < 0.02:
+        face_txt = "Plano / Topo"
+    else:
+        az = (math.degrees(math.atan2(sx_mean, sy_mean)) + 360.0) % 360.0
+        if az < 45 or az >= 315:
+            face_txt = "Norte (mais sol)"
+        elif az < 135:
+            face_txt = "Leste (sol manhã)"
+        elif az < 225:
+            face_txt = "Sul (mais sombra/umidade)"
+        else:
+            face_txt = "Oeste (sol tarde)"
+
+    alertas = []
+    if pct_app >= 2.0:
+        alertas.append(f"{_fmt_pt(pct_app, 1)}% do talhão excede 45° (>100% — APP de encosta)")
+    if ("Suave" in req_relevo_cultura) and ("Declivoso" not in req_relevo_cultura) and (pct_suave < 75.0):
+        alertas.append(
+            f"Cultura exige relevo suave (0–20%), mas {_fmt_pt(100.0 - pct_suave, 0)}% do talhão tem declive >20%"
+        )
+
+    return {
+        "n_pixels": int(np.sum(valido)),
+        "decl_media": round(decl_media, 1),
+        "decl_max": round(decl_max, 1),
+        "pct_suave": round(pct_suave, 1),
+        "pct_decl": round(pct_decl, 1),
+        "pct_forte": round(pct_forte, 1),
+        "pct_app": round(pct_app, 1),
+        "area_suave_ha": round(area_2d_ha * (pct_suave / 100.0), 2),
+        "area_declivosa_ha": round(area_2d_ha * ((100.0 - pct_suave) / 100.0), 2),
+        "fator_3d": round(fator_3d_medio, 4),
+        "area_3d_ha": round(area_3d_ha, 2),
+        "elev_min": elev_min,
+        "elev_max": elev_max,
+        "face": face_txt,
+        "status_alerta": " | ".join(alertas) if alertas else "Adequado ao relevo",
+    }
+# endregion
+
+
+# region Extração de Curvas de Nível (ContourPy + Fallback NumPy Puro)
+def _marching_squares_nivel(x_grid: np.ndarray, y_grid: np.ndarray, z: np.ndarray, nivel: float) -> list[LineString]:
+    """Extrai curvas de nível vetorizadas em NumPy puro (sem depender de C++/GDAL)."""
+    z00 = z[:-1, :-1]
+    z10 = z[:-1, 1:]
+    z11 = z[1:, 1:]
+    z01 = z[1:, :-1]
+
+    valido = np.isfinite(z00) & np.isfinite(z10) & np.isfinite(z11) & np.isfinite(z01)
+    b0 = (z00 >= nivel).astype(np.uint8)
+    b1 = (z10 >= nivel).astype(np.uint8)
+    b2 = (z11 >= nivel).astype(np.uint8)
+    b3 = (z01 >= nivel).astype(np.uint8)
+    caso = (b0 | (b1 << 1) | (b2 << 2) | (b3 << 3))
+    ativo = valido & (caso > 0) & (caso < 15)
+    if not np.any(ativo):
+        return []
+
+    rs, cs = np.where(ativo)
+
+    def interp(xa, ya, za, xb, yb, zb):
+        denom = zb - za
+        t = np.where(np.abs(denom) > 1e-12, (nivel - za) / denom, 0.5)
+        t = np.clip(t, 0.0, 1.0)
+        return xa + t * (xb - xa), ya + t * (yb - ya)
+
+    x00, y00 = x_grid[rs, cs], y_grid[rs, cs]
+    x10, y10 = x_grid[rs, cs + 1], y_grid[rs, cs + 1]
+    x11, y11 = x_grid[rs + 1, cs + 1], y_grid[rs + 1, cs + 1]
+    x01, y01 = x_grid[rs + 1, cs], y_grid[rs + 1, cs]
+
+    zv00, zv10, zv11, zv01 = z00[rs, cs], z10[rs, cs], z11[rs, cs], z01[rs, cs]
+    e0 = interp(x00, y00, zv00, x10, y10, zv10)
+    e1 = interp(x10, y10, zv10, x11, y11, zv11)
+    e2 = interp(x01, y01, zv01, x11, y11, zv11)
+    e3 = interp(x00, y00, zv00, x01, y01, zv01)
+    arestas = [e0, e1, e2, e3]
+
+    tabela = {
+        1: [(3, 0)], 2: [(0, 1)], 3: [(3, 1)], 4: [(1, 2)],
+        5: [(3, 2), (0, 1)], 6: [(0, 2)], 7: [(3, 2)], 8: [(2, 3)],
+        9: [(0, 2)], 10: [(0, 3), (1, 2)], 11: [(1, 2)], 12: [(1, 3)],
+        13: [(0, 1)], 14: [(3, 0)],
+    }
+
+    casos_v = caso[rs, cs]
+    segs = []
+    for idx_cell in range(len(rs)):
+        for a_i, b_i in tabela[int(casos_v[idx_cell])]:
+            p1 = (float(arestas[a_i][0][idx_cell]), float(arestas[a_i][1][idx_cell]))
+            p2 = (float(arestas[b_i][0][idx_cell]), float(arestas[b_i][1][idx_cell]))
+            if p1 != p2:
+                segs.append(LineString([p1, p2]))
+
+    if not segs:
+        return []
+    merged = linemerge(segs)
+    if isinstance(merged, LineString):
+        return [merged]
+    if isinstance(merged, MultiLineString):
+        return list(merged.geoms)
+    return segs
+
+
+def extrair_curvas_nivel(dados_relevo: dict, niveis: list[float], mascara_poly_m=None) -> list[tuple[float, list[LineString]]]:
+    """Extrai curvas de nível em metros locais, recortadas opcionalmente por `mascara_poly_m`."""
+    if dados_relevo is None or dados_relevo.get("dem") is None or not niveis:
+        return []
+
+    x_m = dados_relevo["x_m"]
+    y_m = dados_relevo["y_m"]
+    z = dados_relevo["dem"]
+
+    cg = contourpy.contour_generator(x=x_m, y=y_m, z=z) if _TEM_CONTOURPY else None
+    saida = []
+
+    for nv in niveis:
+        linhas_raw = []
+        if cg is not None:
+            for arr_pts in cg.lines(float(nv)):
+                if len(arr_pts) >= 2:
+                    linhas_raw.append(LineString(arr_pts))
+        else:
+            linhas_raw = _marching_squares_nivel(x_m, y_m, z, float(nv))
+
+        if not linhas_raw:
+            continue
+
+        if mascara_poly_m is not None and not mascara_poly_m.is_empty:
+            recortadas = []
+            for ln in linhas_raw:
+                inter = ln.intersection(mascara_poly_m)
+                if inter.is_empty:
+                    continue
+                if isinstance(inter, LineString) and inter.length > 1.5:
+                    recortadas.append(inter)
+                elif isinstance(inter, MultiLineString):
+                    recortadas.extend([g for g in inter.geoms if g.length > 1.5])
+            if recortadas:
+                saida.append((float(nv), recortadas))
+        else:
+            saida.append((float(nv), linhas_raw))
+
+    return saida
+# endregion
+
+
 # region Fatiamento Espacial (Etapa 1 vs. Etapa 2) e Linhas de Plantio
 def fatiar_poligono_por_area(poly_m, area_alvo_m2: float, angulo_graus: float = 0.0):
     """Recorta exatamente `area_alvo_m2` de `poly_m` ao longo da orientação escolhida usando busca binária."""
@@ -206,8 +575,9 @@ def gerar_linhas_plantio(
     esp_planta: float,
     angulo_graus: float = 0.0,
     bordadura_m: float = 4.0,
+    fator_3d: float = 1.0,
 ) -> tuple[list[LineString], int, float]:
-    """Gera renques paralelos dentro da área útil do talhão e calcula a quantidade de mudas (+5% replantio)."""
+    """Gera renques paralelos dentro da área útil do talhão e calcula mudas ajustadas pela área real 3D (+5% replantio)."""
     if talhao_m.is_empty or talhao_m.area <= 0 or esp_linha <= 0 or esp_planta <= 0:
         return [], 0, 0.0
 
@@ -242,8 +612,69 @@ def gerar_linhas_plantio(
         y += passo_visual
 
     linhas_m = [affinity.rotate(seg, angulo_graus, origin=centro) for seg in segmentos_rot]
-    qtd_mudas = int(math.ceil((comprimento_m / esp_planta) * 1.05))
+    qtd_mudas = int(math.ceil((comprimento_m / esp_planta) * fator_3d * 1.05))
     return linhas_m, qtd_mudas, round(comprimento_m, 1)
+
+
+def gerar_linhas_em_nivel(
+    talhao_m,
+    dados_relevo: dict,
+    esp_linha: float,
+    esp_planta: float,
+    decliv_media_pct: float,
+    fator_3d: float = 1.0,
+    bordadura_m: float = 4.0,
+) -> tuple[list[LineString], int, float, float]:
+    """Gera linhas de plantio acompanhando as curvas de nível do relevo de satélite dentro da área útil."""
+    if talhao_m.is_empty or dados_relevo is None or dados_relevo.get("dem") is None:
+        return [], 0, 0.0, 0.0
+
+    area_util = talhao_m.buffer(-bordadura_m)
+    if area_util.is_empty or area_util.area <= 0:
+        area_util = talhao_m.buffer(-1.0)
+    if area_util.is_empty:
+        return [], 0, 0.0, 0.0
+
+    x_m, y_m, dem = dados_relevo["x_m"], dados_relevo["y_m"], dados_relevo["dem"]
+    minx, miny, maxx, maxy = area_util.bounds
+    mask_bb = (x_m >= minx) & (x_m <= maxx) & (y_m >= miny) & (y_m <= maxy)
+    if not np.any(mask_bb):
+        return [], 0, 0.0, 0.0
+
+    dentro = np.zeros(x_m.shape, dtype=bool)
+    dentro[mask_bb] = contains_xy(area_util, x_m[mask_bb], y_m[mask_bb])
+    elevs = dem[dentro]
+    elevs = elevs[np.isfinite(elevs)]
+    if len(elevs) < 2:
+        return [], 0, 0.0, 0.0
+
+    z_min, z_max = float(np.min(elevs)), float(np.max(elevs))
+    amplitude = z_max - z_min
+    if amplitude < 0.4:
+        return [], 0, 0.0, 0.0
+
+    dz_ideal = max(0.35, esp_linha * max(0.05, decliv_media_pct / 100.0))
+    n_niveis_est = amplitude / dz_ideal
+    fator_visual = 1
+    dz_visual = dz_ideal
+    if n_niveis_est > 140:
+        fator_visual = math.ceil(n_niveis_est / 140)
+        dz_visual = dz_ideal * fator_visual
+
+    niveis = list(np.arange(z_min + dz_visual * 0.5, z_max, dz_visual))
+    curvas = extrair_curvas_nivel(dados_relevo, niveis, mascara_poly_m=area_util)
+
+    linhas_m = []
+    comp_m = 0.0
+    for _, lista_lns in curvas:
+        for ln in lista_lns:
+            linhas_m.append(ln)
+            comp_m += ln.length * fator_visual
+
+    mudas_por_curva = (comp_m / esp_planta) * 1.05
+    mudas_por_area_3d = ((area_util.area * fator_3d) / (esp_linha * esp_planta)) * 1.05
+    qtd_mudas = int(math.ceil(max(mudas_por_curva, mudas_por_area_3d * 0.92)))
+    return linhas_m, qtd_mudas, round(comp_m, 1), round(dz_visual, 2)
 
 
 def _extrair_aneis_wgs84(geom_m, to_wgs84):
@@ -269,10 +700,23 @@ def processar_croqui_fazenda(
     cap_fin_ano0: float,
     limitar_etapa1: bool,
     angulo_linhas: float = 25.0,
+    dados_relevo: dict | None = None,
+    usar_curvas_nivel: bool = True,
+    mostrar_curvas_mestras: bool = True,
+    equidistancia_mestra: float = 5.0,
+    mostrar_pontos_declive: bool = False,
 ) -> dict:
-    """Cruza os polígonos do KMZ com as culturas selecionadas e o orçamento da Etapa 1."""
+    """Cruza os polígonos do KMZ e o relevo automático de satélite com as culturas e o orçamento da Etapa 1."""
     if not poligonos:
-        return {"resumo_df": pd.DataFrame(), "fig": go.Figure(), "kmz_bytes": b"", "area_remanescente_ha": 0.0}
+        return {
+            "resumo_df": pd.DataFrame(),
+            "fig": go.Figure(),
+            "kmz_bytes": b"",
+            "area_remanescente_ha": 0.0,
+            "area_suave_mde_ha": 0.0,
+            "area_declivosa_mde_ha": 0.0,
+            "alertas_talhoes": [],
+        }
 
     to_wgs84 = poligonos[0]["to_wgs84"]
     lon0, lat0 = poligonos[0]["lon0"], poligonos[0]["lat0"]
@@ -283,14 +727,10 @@ def processar_croqui_fazenda(
     talhoes = [p for p in poligonos if p["papel"] == "Talhão Produtivo"]
 
     area_remanescente_ha = 0.0
-    geom_remanescente_m = Polygon()
+    perim_m = unary_union([p["poly_m"] for p in perimetros]) if perimetros else unary_union([p["poly_m"] for p in poligonos])
     if perimetros:
-        perim_m = unary_union([p["poly_m"] for p in perimetros])
         ocupados = [p["poly_m"] for p in (talhoes + infras + apps)]
-        if ocupados:
-            geom_remanescente_m = perim_m.difference(unary_union(ocupados))
-        else:
-            geom_remanescente_m = perim_m
+        geom_remanescente_m = perim_m.difference(unary_union(ocupados)) if ocupados else perim_m
         area_remanescente_ha = round(max(0.0, geom_remanescente_m.area / 10_000.0), 2)
 
     orcamento_restante = float(cap_fin_ano0)
@@ -299,86 +739,185 @@ def processar_croqui_fazenda(
     fig = go.Figure()
     resumo_linhas = []
     itens_kml = []
+    alertas_talhoes = []
+    area_suave_mde_tot = 0.0
+    area_decl_mde_tot = 0.0
 
-    # 1. Desenha Perímetro Total da Fazenda (contorno amarelo)
+    # 1. Perímetro Total da Fazenda (amarelo)
     for idx_p, p in enumerate(perimetros):
         for lons, lats in _extrair_aneis_wgs84(p["poly_m"], to_wgs84):
             fig.add_trace(
-                go.Scattermap(
+                _TraceMapa(
                     lon=lons,
                     lat=lats,
                     mode="lines",
                     line=dict(color="#FDD835", width=3.5),
-                    name=f"Perímetro Fazenda ({p['area_ha']:.2f} ha)",
+                    name=f"Perímetro Fazenda ({_fmt_pt(p['area_ha'])} ha)",
                     showlegend=(idx_p == 0),
-                    hovertemplate=f"<b>{p['nome']}</b><br>Área Total: {p['area_ha']:.2f} ha<extra></extra>",
+                    hovertemplate=f"<b>{p['nome']}</b><br>Área Total: {_fmt_pt(p['area_ha'])} ha<extra></extra>",
                 )
             )
-        itens_kml.append({"nome": p["nome"], "tipo": "perimetro", "geom_m": p["poly_m"], "desc": f"Área Total: {p['area_ha']:.2f} ha"})
+        itens_kml.append({"nome": p["nome"], "tipo": "perimetro", "geom_m": p["poly_m"], "desc": f"Área Total: {_fmt_pt(p['area_ha'])} ha"})
 
-    # 2. Desenha Infraestrutura / Terreiro e Secagem (laranja)
+    # 1b. Zonas de Declividade (>20% e >45%) sobre a fazenda
+    if dados_relevo is not None and mostrar_pontos_declive:
+        x_m, y_m = dados_relevo["x_m"], dados_relevo["y_m"]
+        mask_perim = contains_xy(perim_m, x_m, y_m)
+        decl_all = dados_relevo["decliv_pct"]
+        for faixa_nome, cond, cor_pt in [
+            ("Declive 20–45% (Conservacionista)", mask_perim & (decl_all > 20.0) & (decl_all <= 45.0), "rgba(255, 193, 7, 0.72)"),
+            ("Declive >45% (Forte / APP >45°)", mask_perim & (decl_all > 45.0), "rgba(244, 67, 54, 0.80)"),
+        ]:
+            rs, cs = np.where(cond)
+            if len(rs) > 0:
+                passo_pt = max(1, len(rs) // 1000)
+                lons_pt = dados_relevo["lons"][rs[::passo_pt], cs[::passo_pt]]
+                lats_pt = dados_relevo["lats"][rs[::passo_pt], cs[::passo_pt]]
+                vals_pt = decl_all[rs[::passo_pt], cs[::passo_pt]]
+                fig.add_trace(
+                    _TraceMapa(
+                        lon=lons_pt,
+                        lat=lats_pt,
+                        mode="markers",
+                        marker=dict(size=5, color=cor_pt),
+                        name=faixa_nome,
+                        customdata=np.round(vals_pt, 1),
+                        hovertemplate=f"<b>{faixa_nome}</b><br>Declividade estimada: %{{customdata}}%<extra></extra>",
+                    )
+                )
+
+    # 1c. Curvas de Nível Mestras (Satélite)
+    if dados_relevo is not None and dados_relevo.get("dem") is not None and mostrar_curvas_mestras:
+        mask_p = contains_xy(perim_m, dados_relevo["x_m"], dados_relevo["y_m"])
+        elevs_p = dados_relevo["dem"][mask_p]
+        elevs_p = elevs_p[np.isfinite(elevs_p)]
+        if len(elevs_p) >= 2:
+            z0 = math.ceil(float(np.min(elevs_p)) / equidistancia_mestra) * equidistancia_mestra
+            z1 = float(np.max(elevs_p))
+            niveis_m = list(np.arange(z0, z1 + 0.01, equidistancia_mestra))
+            curvas_m = extrair_curvas_nivel(dados_relevo, niveis_m, mascara_poly_m=perim_m)
+            c_lons, c_lats = [], []
+            linhas_m_kml = []
+            for _, lns in curvas_m:
+                for ln in lns:
+                    linhas_m_kml.append(ln)
+                    ln_wgs = transform(to_wgs84, ln)
+                    xs, ys = ln_wgs.xy
+                    c_lons.extend(list(xs) + [None])
+                    c_lats.extend(list(ys) + [None])
+            if c_lons:
+                fig.add_trace(
+                    _TraceMapa(
+                        lon=c_lons,
+                        lat=c_lats,
+                        mode="lines",
+                        line=dict(color="rgba(255, 213, 79, 0.72)", width=1.4),
+                        name=f"Curvas de Nível (a cada {_fmt_pt(equidistancia_mestra, 0)} m)",
+                        hoverinfo="skip",
+                    )
+                )
+                itens_kml.append({
+                    "nome": f"Curvas de Nível ({_fmt_pt(equidistancia_mestra, 0)}m)",
+                    "tipo": "curvas_mestras",
+                    "geom_m": MultiLineString(linhas_m_kml),
+                    "desc": f"Equidistância vertical: {_fmt_pt(equidistancia_mestra, 0)} m ({dados_relevo['fonte']})",
+                })
+
+    # 2. Infraestrutura / Terreiro e Secagem (laranja)
     for idx_i, inf in enumerate(infras):
         for lons, lats in _extrair_aneis_wgs84(inf["poly_m"], to_wgs84):
             fig.add_trace(
-                go.Scattermap(
+                _TraceMapa(
                     lon=lons,
                     lat=lats,
                     mode="lines",
                     fill="toself",
                     fillcolor="rgba(255, 152, 0, 0.42)",
                     line=dict(color="#FF9800", width=2.5),
-                    name=f"Terreiro & Secagem ({inf['area_ha']:.2f} ha)",
+                    name=f"Terreiro & Secagem ({_fmt_pt(inf['area_ha'])} ha)",
                     showlegend=(idx_i == 0),
-                    hovertemplate=f"<b>{inf['nome']}</b><br>Infraestrutura: {inf['area_ha']:.2f} ha<extra></extra>",
+                    hovertemplate=f"<b>{inf['nome']}</b><br>Infraestrutura: {_fmt_pt(inf['area_ha'])} ha<extra></extra>",
                 )
             )
-        resumo_linhas.append({
+        linha_inf = {
             "Zona / Polígono": inf["nome"],
             "Classificação": "Infraestrutura / Terreiro",
             "Cultura Alocada": "Terreiro, Secagem & Armazenagem",
-            "Área Zona (ha)": inf["area_ha"],
+            "Área 2D (ha)": inf["area_ha"],
             "Etapa 1 Ano 0 (ha)": inf["area_ha"],
             "Etapa 2 Expansão (ha)": 0.0,
             "Mudas / Plantas Est.": "-",
             "Investimento Etapa 1 (R$)": 0.0,
-        })
-        itens_kml.append({"nome": inf["nome"], "tipo": "infra", "geom_m": inf["poly_m"], "desc": f"Infraestrutura ({inf['area_ha']:.2f} ha)"})
+        }
+        if dados_relevo is not None:
+            info_rel_inf = analisar_relevo_talhao(inf["poly_m"], dados_relevo)
+            linha_inf["Área Real 3D (ha)"] = info_rel_inf["area_3d_ha"] if info_rel_inf else inf["area_ha"]
+            linha_inf["Decliv. Média (%)"] = info_rel_inf["decl_media"] if info_rel_inf else 0.0
+            linha_inf["Suave 0–20% (%)"] = info_rel_inf["pct_suave"] if info_rel_inf else 100.0
+            linha_inf["Face Solar"] = info_rel_inf["face"] if info_rel_inf else "-"
+            linha_inf["Aptidão Relevo"] = "Infraestrutura"
+        resumo_linhas.append(linha_inf)
+        itens_kml.append({"nome": inf["nome"], "tipo": "infra", "geom_m": inf["poly_m"], "desc": f"Infraestrutura ({_fmt_pt(inf['area_ha'])} ha)"})
 
-    # 3. Processa cada Talhão Produtivo
+    # 3. Talhões Produtivos
     for idx_t, tal in enumerate(talhoes):
         cor = cores_talhoes[idx_t % len(cores_talhoes)]
         cfg_t = alocacoes_talhoes.get(tal["nome"], {})
+        nome_exib = str(cfg_t.get("nome_exibicao") or tal["nome"]).strip()
         cultura_nome = cfg_t.get("cultura", "(Não plantado)")
         inv_ha = float(cfg_t.get("inv_ha", 0.0))
         esp_linha = float(cfg_t.get("esp_linha", 3.0))
         esp_planta = float(cfg_t.get("esp_planta", 2.0))
         unidade_mudas = cfg_t.get("unidade", "mudas")
         sombra_cfg = cfg_t.get("sombra")
+        req_relevo = str(cfg_t.get("relevo", ""))
+
+        info_rel = analisar_relevo_talhao(tal["poly_m"], dados_relevo, req_relevo)
+        if info_rel is not None:
+            area_suave_mde_tot += info_rel["area_suave_ha"]
+            area_decl_mde_tot += info_rel["area_declivosa_ha"]
+            if cultura_nome != "(Não plantado)" and info_rel["status_alerta"] != "Adequado ao relevo":
+                alertas_talhoes.append(f"**{nome_exib} ({cultura_nome}):** {info_rel['status_alerta']}.")
+
+        fator_3d_tal = info_rel["fator_3d"] if info_rel else 1.0
+        hover_rel = ""
+        if info_rel:
+            hover_rel = (
+                f"<br>Decliv. Média: {_fmt_pt(info_rel['decl_media'], 1)}% (Máx: {_fmt_pt(info_rel['decl_max'], 1)}%)"
+                f"<br>Área Real 3D: {_fmt_pt(info_rel['area_3d_ha'])} ha | Face: {info_rel['face']}"
+            )
 
         if cultura_nome == "(Não plantado)":
             for lons, lats in _extrair_aneis_wgs84(tal["poly_m"], to_wgs84):
                 fig.add_trace(
-                    go.Scattermap(
+                    _TraceMapa(
                         lon=lons,
                         lat=lats,
                         mode="lines",
                         fill="toself",
                         fillcolor="rgba(158, 158, 158, 0.22)",
                         line=dict(color=cor, width=2),
-                        name=f"{tal['nome']} ({tal['area_ha']:.2f} ha — Livre)",
-                        hovertemplate=f"<b>{tal['nome']}</b><br>Área: {tal['area_ha']:.2f} ha (Sem cultura selecionada)<extra></extra>",
+                        name=f"{nome_exib} ({_fmt_pt(tal['area_ha'])} ha — Livre)",
+                        hovertemplate=f"<b>{nome_exib}</b><br>Área 2D: {_fmt_pt(tal['area_ha'])} ha{hover_rel}<extra></extra>",
                     )
                 )
-            resumo_linhas.append({
-                "Zona / Polígono": tal["nome"],
+            linha_t = {
+                "Zona / Polígono": nome_exib,
                 "Classificação": "Talhão Produtivo",
                 "Cultura Alocada": "Não selecionada",
-                "Área Zona (ha)": tal["area_ha"],
+                "Área 2D (ha)": tal["area_ha"],
                 "Etapa 1 Ano 0 (ha)": 0.0,
                 "Etapa 2 Expansão (ha)": tal["area_ha"],
                 "Mudas / Plantas Est.": "0",
                 "Investimento Etapa 1 (R$)": 0.0,
-            })
+            }
+            if dados_relevo is not None:
+                linha_t["Área Real 3D (ha)"] = info_rel["area_3d_ha"] if info_rel else tal["area_ha"]
+                linha_t["Decliv. Média (%)"] = info_rel["decl_media"] if info_rel else 0.0
+                linha_t["Suave 0–20% (%)"] = info_rel["pct_suave"] if info_rel else 0.0
+                linha_t["Face Solar"] = info_rel["face"] if info_rel else "-"
+                linha_t["Aptidão Relevo"] = info_rel["status_alerta"] if info_rel else "-"
+            resumo_linhas.append(linha_t)
             continue
 
         if limitar_etapa1 and inv_ha > 0:
@@ -391,21 +930,21 @@ def processar_croqui_fazenda(
         ha_expansao = max(0.0, round(tal["area_ha"] - ha_viavel, 2))
         et1_m, et2_m = fatiar_poligono_por_area(tal["poly_m"], ha_viavel * 10_000.0, angulo_linhas)
 
-        # Desenha Etapa 1 (preenchido)
+        # Desenha Etapa 1
         for idx_a, (lons, lats) in enumerate(_extrair_aneis_wgs84(et1_m, to_wgs84)):
             fig.add_trace(
-                go.Scattermap(
+                _TraceMapa(
                     lon=lons,
                     lat=lats,
                     mode="lines",
                     fill="toself",
                     fillcolor=_hex_para_rgba(cor, 0.36),
                     line=dict(color=cor, width=2.5),
-                    name=f"{tal['nome']} • {cultura_nome} ({ha_viavel:.2f} ha)",
+                    name=f"{nome_exib} • {cultura_nome} ({_fmt_pt(ha_viavel)} ha)",
                     showlegend=(idx_a == 0),
                     hovertemplate=(
-                        f"<b>{tal['nome']} — Etapa 1</b><br>Cultura: {cultura_nome}<br>"
-                        f"Área Implantada: {ha_viavel:.2f} ha<extra></extra>"
+                        f"<b>{nome_exib} — Etapa 1</b><br>Cultura: {cultura_nome}<br>"
+                        f"Área Implantada: {_fmt_pt(ha_viavel)} ha{hover_rel}<extra></extra>"
                     ),
                 )
             )
@@ -414,24 +953,39 @@ def processar_croqui_fazenda(
         if not et2_m.is_empty and ha_expansao > 0.02:
             for idx_b, (lons, lats) in enumerate(_extrair_aneis_wgs84(et2_m, to_wgs84)):
                 fig.add_trace(
-                    go.Scattermap(
+                    _TraceMapa(
                         lon=lons,
                         lat=lats,
                         mode="lines",
                         fill="toself",
                         fillcolor="rgba(255, 255, 255, 0.10)",
                         line=dict(color=cor, width=1.8),
-                        name=f"{tal['nome']} • Expansão Etapa 2 ({ha_expansao:.2f} ha)",
+                        name=f"{nome_exib} • Expansão Etapa 2 ({_fmt_pt(ha_expansao)} ha)",
                         showlegend=(idx_b == 0),
                         hovertemplate=(
-                            f"<b>{tal['nome']} — Etapa 2 (Expansão)</b><br>Cultura: {cultura_nome}<br>"
-                            f"Área Restante: {ha_expansao:.2f} ha<extra></extra>"
+                            f"<b>{nome_exib} — Etapa 2 (Expansão)</b><br>Cultura: {cultura_nome}<br>"
+                            f"Área Restante: {_fmt_pt(ha_expansao)} ha{hover_rel}<extra></extra>"
                         ),
                     )
                 )
 
-        # Gera linhas de plantio dentro da Etapa 1
-        linhas_m, qtd_mudas, _ = gerar_linhas_plantio(et1_m, esp_linha, esp_planta, angulo_linhas)
+        # Traça linhas de plantio (Curvas de Nível do satélite ou Linhas Retas)
+        usou_nivel = False
+        linhas_m = []
+        qtd_mudas = 0
+        dz_usado = 0.0
+        if usar_curvas_nivel and dados_relevo is not None and info_rel is not None:
+            linhas_m, qtd_mudas, _, dz_usado = gerar_linhas_em_nivel(
+                et1_m, dados_relevo, esp_linha, esp_planta, info_rel["decl_media"], fator_3d=fator_3d_tal
+            )
+            if linhas_m:
+                usou_nivel = True
+
+        if not usou_nivel:
+            linhas_m, qtd_mudas, _ = gerar_linhas_plantio(
+                et1_m, esp_linha, esp_planta, angulo_linhas, fator_3d=fator_3d_tal
+            )
+
         if linhas_m:
             all_lons, all_lats = [], []
             for seg in linhas_m:
@@ -440,14 +994,19 @@ def processar_croqui_fazenda(
                 all_lons.extend(list(xs) + [None])
                 all_lats.extend(list(ys) + [None])
 
+            rotulo_linhas = (
+                f"Renques em Nível {cultura_nome} (ΔZ {_fmt_pt(dz_usado)} m)"
+                if usou_nivel
+                else f"Linhas {cultura_nome} ({_fmt_pt(esp_linha, 1)}m × {_fmt_pt(esp_planta, 1)}m)"
+            )
             fig.add_trace(
-                go.Scattermap(
+                _TraceMapa(
                     lon=all_lons,
                     lat=all_lats,
                     mode="lines",
-                    line=dict(color="#FFFFFF", width=1.1),
-                    opacity=0.78,
-                    name=f"Linhas {cultura_nome} ({esp_linha}m × {esp_planta}m)",
+                    line=dict(color="#FFFFFF", width=1.15),
+                    opacity=0.82,
+                    name=rotulo_linhas,
                     hoverinfo="skip",
                 )
             )
@@ -455,60 +1014,68 @@ def processar_croqui_fazenda(
         txt_mudas = f"{qtd_mudas:,}".replace(",", ".") + f" {unidade_mudas}"
         if sombra_cfg:
             _, qtd_sombra, _ = gerar_linhas_plantio(
-                et1_m, sombra_cfg["esp_linha"], sombra_cfg["esp_planta"], angulo_linhas
+                et1_m, sombra_cfg["esp_linha"], sombra_cfg["esp_planta"], angulo_linhas, fator_3d=fator_3d_tal
             )
             txt_mudas += " + " + f"{qtd_sombra:,}".replace(",", ".") + f" {sombra_cfg['unidade']}"
 
-        resumo_linhas.append({
-            "Zona / Polígono": tal["nome"],
+        linha_t = {
+            "Zona / Polígono": nome_exib,
             "Classificação": "Talhão Produtivo",
             "Cultura Alocada": cultura_nome,
-            "Área Zona (ha)": tal["area_ha"],
+            "Área 2D (ha)": tal["area_ha"],
             "Etapa 1 Ano 0 (ha)": round(ha_viavel, 2),
             "Etapa 2 Expansão (ha)": round(ha_expansao, 2),
             "Mudas / Plantas Est.": txt_mudas,
             "Investimento Etapa 1 (R$)": round(ha_viavel * inv_ha, 2),
-        })
+        }
+        if dados_relevo is not None:
+            linha_t["Área Real 3D (ha)"] = info_rel["area_3d_ha"] if info_rel else tal["area_ha"]
+            linha_t["Decliv. Média (%)"] = info_rel["decl_media"] if info_rel else 0.0
+            linha_t["Suave 0–20% (%)"] = info_rel["pct_suave"] if info_rel else 0.0
+            linha_t["Face Solar"] = info_rel["face"] if info_rel else "-"
+            linha_t["Aptidão Relevo"] = info_rel["status_alerta"] if info_rel else "-"
+        resumo_linhas.append(linha_t)
 
         if not et1_m.is_empty:
             itens_kml.append({
-                "nome": f"{tal['nome']} - Etapa 1 ({cultura_nome})",
+                "nome": f"{nome_exib} - Etapa 1 ({cultura_nome})",
                 "tipo": "etapa1",
                 "geom_m": et1_m,
-                "desc": f"Cultura: {cultura_nome} | Área: {ha_viavel:.2f} ha | {txt_mudas}",
+                "desc": f"Cultura: {cultura_nome} | Área: {_fmt_pt(ha_viavel)} ha | {txt_mudas}",
             })
         if not et2_m.is_empty and ha_expansao > 0.02:
             itens_kml.append({
-                "nome": f"{tal['nome']} - Etapa 2 Expansão ({cultura_nome})",
+                "nome": f"{nome_exib} - Etapa 2 Expansão ({cultura_nome})",
                 "tipo": "etapa2",
                 "geom_m": et2_m,
-                "desc": f"Expansão Futura: {cultura_nome} | Área: {ha_expansao:.2f} ha",
+                "desc": f"Expansão Futura: {cultura_nome} | Área: {_fmt_pt(ha_expansao)} ha",
             })
         if linhas_m:
             itens_kml.append({
-                "nome": f"Linhas Plantio - {tal['nome']} ({cultura_nome})",
+                "nome": f"Linhas Plantio - {nome_exib} ({cultura_nome})",
                 "tipo": "linhas",
                 "geom_m": MultiLineString(linhas_m),
-                "desc": f"Espaçamento {esp_linha}m x {esp_planta}m | {txt_mudas}",
+                "desc": f"{'Em nível (Satélite)' if usou_nivel else 'Retas'} | {_fmt_pt(esp_linha, 1)}m x {_fmt_pt(esp_planta, 1)}m | {txt_mudas}",
             })
 
-    fig.update_layout(
-        height=610,
-        map=dict(
-            style="white-bg",
-            layers=[
-                {
-                    "below": "traces",
-                    "sourcetype": "raster",
-                    "sourceattribution": "Esri World Imagery",
-                    "source": [
-                        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
-                    ],
-                }
-            ],
-            center=dict(lat=lat0, lon=lon0),
-            zoom=14.6,
-        ),
+    cfg_mapa = dict(
+        style="white-bg",
+        layers=[
+            {
+                "below": "traces",
+                "sourcetype": "raster",
+                "sourceattribution": "Esri World Imagery",
+                "source": [
+                    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+                ],
+            }
+        ],
+        center=dict(lat=lat0, lon=lon0),
+        zoom=14.6,
+    )
+
+    layout_kwargs = dict(
+        height=620,
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -520,6 +1087,12 @@ def processar_croqui_fazenda(
         ),
         margin=dict(l=0, r=0, t=45, b=0),
     )
+    if _USAR_SCATTERMAP:
+        layout_kwargs["map"] = cfg_mapa
+    else:
+        layout_kwargs["mapbox"] = cfg_mapa
+
+    fig.update_layout(**layout_kwargs)
 
     kmz_bytes = _gerar_kmz_saida(itens_kml, to_wgs84)
     return {
@@ -527,6 +1100,9 @@ def processar_croqui_fazenda(
         "fig": fig,
         "kmz_bytes": kmz_bytes,
         "area_remanescente_ha": area_remanescente_ha,
+        "area_suave_mde_ha": round(area_suave_mde_tot, 2),
+        "area_declivosa_mde_ha": round(area_decl_mde_tot, 2),
+        "alertas_talhoes": alertas_talhoes,
     }
 
 
@@ -537,13 +1113,14 @@ def _hex_para_rgba(hex_cor: str, alfa: float) -> str:
 
 
 def _gerar_kmz_saida(itens_kml: list[dict], to_wgs84) -> bytes:
-    """Empacota os talhões recortados e as linhas de plantio em um arquivo .kmz pronto para o Google Earth."""
+    """Empacota os talhões recortados, curvas de nível e linhas de plantio em um arquivo .kmz para o Google Earth."""
     estilos = {
         "perimetro": ("ff35d8fd", "00ffffff", "3"),
         "infra": ("ff0098ff", "660098ff", "2"),
         "etapa1": ("ffd4bc00", "66d4bc00", "2.5"),
         "etapa2": ("ff5053ef", "265053ef", "1.5"),
         "linhas": ("ffffffff", "00ffffff", "1"),
+        "curvas_mestras": ("b84fd5ff", "00ffffff", "1.5"),
     }
 
     partes_xml = [
