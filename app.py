@@ -2,10 +2,12 @@ import importlib
 import pandas as pd
 import streamlit as st
 import graficos
+import mapa_kmz
 import motor
 
 importlib.reload(motor)
 importlib.reload(graficos)
+importlib.reload(mapa_kmz)
 
 from graficos import (
     fmt_num,
@@ -15,6 +17,11 @@ from graficos import (
     grafico_fluxo_10_anos,
     grafico_margem_seguranca,
     grafico_radar_esg,
+)
+from mapa_kmz import (
+    ler_arquivos_kmz,
+    obter_espacamento_cultura,
+    processar_croqui_fazenda,
 )
 from motor import (
     carregar_dados,
@@ -337,11 +344,12 @@ st.dataframe(
 
 st.divider()
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "Ranking das Culturas",
     "Matriz dos Consórcios",
     "Análise Visual",
     "Caixa, Expansão & Estresse",
+    "Mapa & Croqui de Plantio (KMZ)",
 ])
 
 # region Aba 1: Ranking das Culturas
@@ -718,4 +726,150 @@ with tab4:
             ),
         })
         st.dataframe(df_est_exibir, use_container_width=True, hide_index=True)
+# endregion
+
+# region Aba 5: Mapa & Croqui de Plantio (KMZ)
+with tab5:
+    st.subheader("Mapa Interativo & Croqui de Plantio (Integração Google Earth .KMZ)")
+    st.caption(
+        "Envie os arquivos .kmz da propriedade (ou a pasta única salva no Google Earth Pro) para visualizar os talhões sobre imagem de satélite, "
+        "recortar automaticamente a Etapa 1 (Ano 0) conforme o crédito disponível e traçar as linhas de plantio."
+    )
+
+    up_col, opt_col = st.columns([2, 1])
+    with up_col:
+        arquivos_kmz = st.file_uploader(
+            "Enviar arquivo(s) .KMZ ou .KML da Fazenda",
+            type=["kmz", "kml"],
+            accept_multiple_files=True,
+            key="uploader_kmz_fazenda",
+            help="Você pode selecionar vários .kmz de uma vez (perímetro, zonas de plantio e terreiro) ou um único .kmz da pasta do Google Earth.",
+        )
+    with opt_col:
+        incluir_ocultos_kmz = st.checkbox(
+            "Incluir polígonos desmarcados no Google Earth?",
+            value=False,
+            help="Mantém ignorados polígonos que estavam com a caixa desmarcada no Google Earth (ex.: rascunhos sem título).",
+        )
+        limitar_orcamento_kmz = st.checkbox(
+            "Recortar Etapa 1 pelo orçamento do Ano 0?",
+            value=True,
+            help="Quando marcado, divide cada talhão entre a área viável no Ano 0 (Etapa 1) e a área de expansão futura (Etapa 2).",
+        )
+
+    if not arquivos_kmz:
+        st.info(
+            "Nenhum arquivo .KMZ carregado ainda. Envie acima os arquivos exportados do Google Earth Pro "
+            "(ex.: perímetro da fazenda, zonas de plantio e área de terreiro/secagem) para gerar o croqui interativo."
+        )
+    else:
+        poligonos_kmz = ler_arquivos_kmz(arquivos_kmz, incluir_ocultos=incluir_ocultos_kmz)
+        if not poligonos_kmz:
+            st.warning("Não foram encontrados polígonos válidos nos arquivos enviados.")
+        else:
+            talhoes_kmz = [p for p in poligonos_kmz if p["papel"] == "Talhão Produtivo"]
+            perimetros_kmz = [p for p in poligonos_kmz if p["papel"] == "Perímetro Total"]
+            infras_kmz = [p for p in poligonos_kmz if p["papel"] == "Infraestrutura / Terreiro"]
+
+            area_perim_tot = sum(p["area_ha"] for p in perimetros_kmz)
+            area_talhoes_tot = sum(p["area_ha"] for p in talhoes_kmz)
+            area_infra_tot = sum(p["area_ha"] for p in infras_kmz)
+
+            # Mapa de custos por hectare das culturas e consórcios disponíveis
+            mapa_inv_ha = {"(Não plantado)": 0.0}
+            for _, r_m in res["motor"].iterrows():
+                mapa_inv_ha[r_m["cultura"]] = float(r_m["inv_ha"])
+            for _, r_c in res["consorcios"].iterrows():
+                mapa_inv_ha[r_c["consorcio"]] = float(r_c["inv_ha"])
+
+            opcoes_plantio_kmz = ["(Não plantado)"] + res["motor"]["cultura"].tolist() + res["consorcios"]["consorcio"].tolist()
+
+            st.markdown("#### Distribuição de Culturas por Talhão Mapeado")
+            alocacoes_kmz = {}
+            if not talhoes_kmz:
+                st.warning("Nenhum talhão de plantio foi identificado (apenas perímetro ou infraestrutura). Renomeie as zonas de plantio no Google Earth se necessário.")
+            else:
+                cols_tal = st.columns(min(3, len(talhoes_kmz)))
+                for idx_t, tal in enumerate(talhoes_kmz):
+                    with cols_tal[idx_t % len(cols_tal)]:
+                        with st.container(border=True):
+                            st.markdown(f"**{tal['nome']}** ({fmt_num(tal['area_ha'], 2, ' ha')})")
+                            idx_def = min(idx_t + 1, len(opcoes_plantio_kmz) - 1)
+                            cult_esc = st.selectbox(
+                                "Cultura / Consórcio:",
+                                options=opcoes_plantio_kmz,
+                                index=idx_def,
+                                key=f"kmz_cult_{idx_t}",
+                            )
+                            esp_pad = obter_espacamento_cultura(cult_esc)
+                            c_e1, c_e2 = st.columns(2)
+                            with c_e1:
+                                esp_l = st.number_input(
+                                    "Entre linhas (m)",
+                                    min_value=0.2,
+                                    max_value=50.0,
+                                    value=float(esp_pad["esp_linha"]),
+                                    step=0.1,
+                                    key=f"kmz_espl_{idx_t}",
+                                )
+                            with c_e2:
+                                esp_p = st.number_input(
+                                    "Entre plantas (m)",
+                                    min_value=0.1,
+                                    max_value=50.0,
+                                    value=float(esp_pad["esp_planta"]),
+                                    step=0.1,
+                                    key=f"kmz_espp_{idx_t}",
+                                )
+                            alocacoes_kmz[tal["nome"]] = {
+                                "cultura": cult_esc,
+                                "inv_ha": mapa_inv_ha.get(cult_esc, 0.0),
+                                "esp_linha": esp_l,
+                                "esp_planta": esp_p,
+                                "unidade": esp_pad["unidade"],
+                                "sombra": esp_pad["sombra"],
+                            }
+
+            angulo_renques = st.slider(
+                "Orientação / Ângulo das Linhas de Plantio (graus — ajuste conforme curvas de nível):",
+                min_value=0,
+                max_value=180,
+                value=30,
+                step=5,
+                key="kmz_angulo_linhas",
+            )
+
+            croqui = processar_croqui_fazenda(
+                poligonos=poligonos_kmz,
+                alocacoes_talhoes=alocacoes_kmz,
+                cap_fin_ano0=res["cap_fin"],
+                limitar_etapa1=limitar_orcamento_kmz,
+                angulo_linhas=float(angulo_renques),
+            )
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Perímetro Total (KMZ)", f"{fmt_num(area_perim_tot, 2)} ha" if area_perim_tot > 0 else f"{fmt_num(area_talhoes_tot + area_infra_tot, 2)} ha")
+            k2.metric("Talhões de Plantio", f"{fmt_num(area_talhoes_tot, 2)} ha")
+            k3.metric("Terreiro & Secagem", f"{fmt_num(area_infra_tot, 2)} ha")
+            k4.metric("Mata / Área Remanescente", f"{fmt_num(croqui['area_remanescente_ha'], 2)} ha")
+
+            st.plotly_chart(croqui["fig"], use_container_width=True)
+
+            df_res_kmz = croqui["resumo_df"]
+            if not df_res_kmz.empty:
+                df_res_kmz_exibir = df_res_kmz.copy()
+                df_res_kmz_exibir["Área Zona (ha)"] = df_res_kmz_exibir["Área Zona (ha)"].apply(lambda x: fmt_num(x, 2))
+                df_res_kmz_exibir["Etapa 1 Ano 0 (ha)"] = df_res_kmz_exibir["Etapa 1 Ano 0 (ha)"].apply(lambda x: fmt_num(x, 2))
+                df_res_kmz_exibir["Etapa 2 Expansão (ha)"] = df_res_kmz_exibir["Etapa 2 Expansão (ha)"].apply(lambda x: fmt_num(x, 2))
+                df_res_kmz_exibir["Investimento Etapa 1 (R$)"] = df_res_kmz_exibir["Investimento Etapa 1 (R$)"].apply(lambda x: fmt_num(x, 2))
+                st.dataframe(df_res_kmz_exibir, use_container_width=True, hide_index=True)
+
+            if croqui["kmz_bytes"]:
+                st.download_button(
+                    label="Baixar Croqui com Linhas de Plantio (.kmz para Google Earth / Celular)",
+                    data=croqui["kmz_bytes"],
+                    file_name="Croqui_Plantio_Fazenda_Venancio.kmz",
+                    mime="application/vnd.google-earth.kmz",
+                    use_container_width=True,
+                )
 # endregion
